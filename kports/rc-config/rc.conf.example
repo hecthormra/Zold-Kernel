@@ -1,0 +1,9 @@
+# Example /etc/rc.conf for ZoldOS (template — copy to /etc/rc.conf to use).
+# Today kinit runs the fixed scripts in /etc/kinit.d (kinit-rc package);
+# this file is the canonical shape a future rc.conf parser will consume:
+# KEY=value lines read before the kinit.d scripts run.
+
+# Host name reported by uname -n.
+hostname="zoldos"
+# Message of the day shown by 01-motd.sh (see also /etc/motd).
+motd_file="/etc/motd"

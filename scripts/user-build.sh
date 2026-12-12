@@ -1,0 +1,59 @@
+#!/bin/sh
+# Build the native ring-3 programs and pack them into the initramfs archive.
+set -eu
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+USER_DIR="$ROOT/user"
+TARGET=x86_64-unknown-linux-gnu
+IMAGE="$ROOT/build/initramfs"
+ARCHIVE="$ROOT/build/initramfs.tar"
+export CARGO_TARGET_DIR="$ROOT/target/user"
+
+rm -rf "$IMAGE/bin" "$IMAGE/etc" "$IMAGE/kports"
+mkdir -p "$IMAGE/bin" "$IMAGE/etc/kinit.d"
+
+# The user program is a freestanding ELF: no crt, no libc, fixed load address.
+export RUSTFLAGS="-C panic=abort \
+    -C relocation-model=static \
+    -C linker=ld.bfd \
+    -C link-arg=-T$USER_DIR/user.ld \
+    -C link-arg=-static \
+    -C link-arg=-no-pie \
+    -C link-arg=-z \
+    -C link-arg=max-page-size=0x1000"
+
+cargo build --release --manifest-path "$USER_DIR/Cargo.toml" --target "$TARGET"
+
+for prog in hello echo cat ls pwd true false ksh kinit mkdir rm touch grep tar sed test basename dirname head wc uname; do
+    cp "$CARGO_TARGET_DIR/$TARGET/release/$prog" "$IMAGE/bin/$prog"
+done
+
+if [ -f "$ROOT/kports/kpkg/kpkg" ]; then
+    cp "$ROOT/kports/kpkg/kpkg" "$IMAGE/bin/kpkg"
+    chmod 755 "$IMAGE/bin/kpkg"
+fi
+if [ -d "$ROOT/kports" ]; then
+    cp -R "$ROOT/kports" "$IMAGE/kports"
+fi
+
+printf 'ZoldOS native userland\n' > "$IMAGE/etc/motd"
+if [ -d "$ROOT/kports/kinit-rc" ]; then
+    # Only numbered run-command scripts belong in /etc/kinit.d; recipe.sh
+    # and package.sh of the kinit-rc package itself must not be copied.
+    cp "$ROOT/kports/kinit-rc/"[0-9][0-9]-*.sh "$IMAGE/etc/kinit.d/"
+else
+    cat > "$IMAGE/etc/kinit.d/01-motd.sh" <<'EOF'
+#!/bin/ksh
+echo "ZoldOS services starting"
+cat /etc/motd
+EOF
+fi
+
+rm -f "$ARCHIVE"
+# Deterministic USTAR archive.  The kernel parser only needs regular files and
+# directories; timestamps and ownership are fixed so builds are reproducible.
+tar --format=ustar --sort=name --mtime='UTC 2020-01-01' \
+    --owner=0 --group=0 --numeric-owner \
+    -C "$IMAGE" -cf "$ARCHIVE" .
+
+echo "initramfs: $ARCHIVE"

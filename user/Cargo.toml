@@ -1,0 +1,25 @@
+[package]
+name = "zold-user"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Native ZoldOS userland runtime and programs"
+
+# Keep this crate independent from the kernel package.  It is built by
+# scripts/user-build.sh and packed into the initramfs; it is never part of the
+# kernel's Cargo build.
+[workspace]
+
+[lib]
+name = "zoldrt"
+path = "src/lib.rs"
+test = false
+bench = false
+harness = false
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+debug = true
+lto = true
+codegen-units = 1

@@ -1,0 +1,327 @@
+#!/bin/sh
+# kpkg -- source-based package manager for ZoldOS, implemented entirely as a
+# shell script.  It runs under /bin/ksh on ZoldOS and under POSIX sh on a
+# development host.  There is no compiled kpkg binary.
+#
+# A package is a recipe directory:
+#   <repo>/<pkg>/recipe.sh     metadata variables (pkgname, pkgver, source...)
+#   <repo>/<pkg>/build.sh      optional: builds into $builddir / $pkgdir
+#   <repo>/<pkg>/package.sh    optional: installs payload into $pkgdir
+#   <repo>/<pkg>/src/          optional local source tree (source= empty)
+#
+# Commands:
+#   kpkg list
+#   kpkg info <pkg>
+#   kpkg fetch <pkg>
+#   kpkg build <pkg>
+#   kpkg install <pkg>
+#   kpkg remove <pkg>
+#   kpkg query <pkg>
+#
+# Environment overrides:
+#   KPKG_REPO    recipe repository (default: /kports)
+#   KPKG_CACHE   download cache    (default: /var/cache/kpkg)
+#   KPKG_WORK    build work area   (default: /var/tmp/kpkg)
+#   KPKG_PREFIX  install prefix    (default: /)
+#   KPKG_SHELL   interpreter for build/package scripts
+#                (default: /bin/ksh when present, otherwise sh)
+
+prog_name=$0
+cmd=${1:-}
+if [ $# -gt 0 ]; then
+    shift
+fi
+
+KPKG_REPO=${KPKG_REPO:-/kports}
+KPKG_CACHE=${KPKG_CACHE:-/var/cache/kpkg}
+KPKG_WORK=${KPKG_WORK:-/var/tmp/kpkg}
+KPKG_PREFIX=${KPKG_PREFIX:-/}
+if [ -z "${KPKG_SHELL:-}" ]; then
+    if [ -x /bin/ksh ]; then
+        KPKG_SHELL=/bin/ksh
+    else
+        KPKG_SHELL=sh
+    fi
+fi
+
+# --- help / usage -----------------------------------------------------------
+if [ -z "$cmd" ] || [ "$cmd" = help ] || [ "$cmd" = --help ] || [ "$cmd" = -h ]; then
+    echo "usage: kpkg <command> [args...]"
+    echo "commands:"
+    echo "  list             list packages in \$KPKG_REPO ($KPKG_REPO)"
+    echo "  info <pkg>       show recipe metadata for a package"
+    echo "  fetch <pkg>      fetch/extract a package source tree"
+    echo "  build <pkg>      build a package into its staging directory"
+    echo "  install <pkg>    build and install into \$KPKG_PREFIX ($KPKG_PREFIX)"
+    echo "  remove <pkg>     remove an installed package by manifest"
+    echo "  query <pkg>      exit 0 if a package is installed"
+    exit 0
+fi
+
+# --- list -------------------------------------------------------------------
+if [ "$cmd" = list ]; then
+    if [ ! -d "$KPKG_REPO" ]; then
+        echo "kpkg: repository not found: $KPKG_REPO" >&2
+        exit 1
+    fi
+    for recipe in "$KPKG_REPO"/*/recipe.sh; do
+        if [ -f "$recipe" ]; then
+            rest=${recipe#"$KPKG_REPO"/}
+            echo "${rest%%/recipe.sh}"
+        fi
+    done
+    exit 0
+fi
+
+# --- info -------------------------------------------------------------------
+if [ "$cmd" = info ]; then
+    if [ $# -lt 1 ]; then
+        echo "usage: kpkg info <pkg>" >&2
+        exit 2
+    fi
+    pkg=$1
+    case $pkg in
+        */*) echo "kpkg: invalid package name: $pkg" >&2; exit 2 ;;
+    esac
+    recipe=$KPKG_REPO/$pkg/recipe.sh
+    if [ ! -f "$recipe" ]; then
+        echo "kpkg: package not found: $pkg" >&2
+        exit 1
+    fi
+    pkgname=
+    pkgver=
+    pkgdesc=
+    source=
+    depends=
+    arch=
+    . "$recipe"
+    echo "name: ${pkgname:-$pkg}"
+    echo "version: ${pkgver:-0}"
+    echo "description: ${pkgdesc:-}"
+    echo "arch: ${arch:-x86_64}"
+    echo "source: ${source:-}"
+    echo "depends: ${depends:-}"
+    exit 0
+fi
+
+# --- query ------------------------------------------------------------------
+if [ "$cmd" = query ]; then
+    if [ $# -lt 1 ]; then
+        echo "usage: kpkg query <pkg>" >&2
+        exit 2
+    fi
+    pkg=$1
+    manifest=$KPKG_PREFIX/var/lib/kpkg/$pkg.files
+    if [ -f "$manifest" ]; then
+        echo "$pkg installed"
+        exit 0
+    fi
+    exit 1
+fi
+
+# --- remove -----------------------------------------------------------------
+if [ "$cmd" = remove ]; then
+    if [ $# -lt 1 ]; then
+        echo "usage: kpkg remove <pkg>" >&2
+        exit 2
+    fi
+    pkg=$1
+    case $pkg in
+        */*) echo "kpkg: invalid package name: $pkg" >&2; exit 2 ;;
+    esac
+    manifest=$KPKG_PREFIX/var/lib/kpkg/$pkg.files
+    if [ ! -f "$manifest" ]; then
+        echo "kpkg: package not installed: $pkg" >&2
+        exit 1
+    fi
+    while read path; do
+        case $path in
+            /*|../*|*/../*|./*)
+                echo "kpkg: unsafe path in manifest: $path" >&2
+                exit 1
+                ;;
+            '')
+                :
+                ;;
+            *)
+                if [ -f "$KPKG_PREFIX/$path" ]; then
+                    rm -f "$KPKG_PREFIX/$path" || exit 1
+                fi
+                ;;
+        esac
+    done < "$manifest"
+    rm -f "$manifest" "$KPKG_PREFIX/var/lib/kpkg/$pkg.pkginfo"
+    echo "kpkg: removed $pkg"
+    exit 0
+fi
+
+# --- fetch / build / install: load the recipe -------------------------------
+if [ "$cmd" = fetch ] || [ "$cmd" = build ] || [ "$cmd" = install ]; then
+    if [ $# -lt 1 ]; then
+        echo "usage: kpkg $cmd <pkg>" >&2
+        exit 2
+    fi
+    pkg=$1
+    case $pkg in
+        */*) echo "kpkg: invalid package name: $pkg" >&2; exit 2 ;;
+    esac
+    recipe_dir=$KPKG_REPO/$pkg
+    recipe=$recipe_dir/recipe.sh
+    if [ ! -f "$recipe" ]; then
+        echo "kpkg: package not found: $pkg" >&2
+        exit 1
+    fi
+    pkgname=
+    pkgver=
+    pkgdesc=
+    source=
+    depends=
+    arch=
+    . "$recipe"
+    if [ -z "${pkgname:-}" ]; then
+        pkgname=$pkg
+    fi
+    if [ -z "${pkgver:-}" ]; then
+        pkgver=0
+    fi
+    workdir=$KPKG_WORK/$pkgname-$pkgver
+    builddir=$workdir/build
+    srcdir=$workdir/src
+    pkgdir=$workdir/package
+    if [ "$cmd" != fetch ]; then
+        for dep in $depends; do
+            if [ ! -f "$KPKG_PREFIX/var/lib/kpkg/$dep.files" ]; then
+                echo "kpkg: missing dependency: $dep" >&2
+                exit 1
+            fi
+        done
+    fi
+fi
+
+# --- fetch / build / install: obtain the source tree ------------------------
+if [ "$cmd" = fetch ] || [ "$cmd" = build ] || [ "$cmd" = install ]; then
+    if [ -z "$workdir" ] || [ "$workdir" = / ]; then
+        echo "kpkg: internal error: bad work directory" >&2
+        exit 1
+    fi
+    rm -rf "$workdir"
+    mkdir -p "$srcdir" "$KPKG_CACHE" || exit 1
+
+    fetch_path=
+    case $source in
+        http://*|https://*|ftp://*)
+            fetch_path=$KPKG_CACHE/${source##*/}
+            if [ ! -f "$fetch_path" ]; then
+                if wget -q -O "$fetch_path" "$source"; then
+                    :
+                elif curl -fL -o "$fetch_path" "$source"; then
+                    :
+                else
+                    echo "kpkg: failed to download: $source" >&2
+                    exit 1
+                fi
+            fi
+            ;;
+        /*)
+            fetch_path=$source
+            ;;
+        '')
+            fetch_path=$recipe_dir/src
+            ;;
+        *)
+            fetch_path=$recipe_dir/$source
+            ;;
+    esac
+
+    if [ ! -e "$fetch_path" ]; then
+        echo "kpkg: source not found: $fetch_path" >&2
+        exit 1
+    fi
+
+    case $fetch_path in
+        *.tar.gz|*.tgz|*.tar.bz2|*.tar.xz|*.tar)
+            tar -xf "$fetch_path" -C "$srcdir" || exit 1
+            ;;
+        *.zip)
+            unzip -q "$fetch_path" -d "$srcdir" || exit 1
+            ;;
+        *)
+            if [ -d "$fetch_path" ]; then
+                cp -R "$fetch_path/." "$srcdir/" || exit 1
+            else
+                cp "$fetch_path" "$srcdir/" || exit 1
+            fi
+            ;;
+    esac
+
+    if [ "$cmd" = fetch ]; then
+        echo "$srcdir"
+        exit 0
+    fi
+fi
+
+# --- build / install: run build.sh and package.sh ---------------------------
+if [ "$cmd" = build ] || [ "$cmd" = install ]; then
+    rm -rf "$builddir" "$pkgdir"
+    mkdir -p "$builddir" "$pkgdir" || exit 1
+    prefix=$KPKG_PREFIX
+    export pkgname pkgver pkgdesc source srcdir builddir pkgdir prefix
+    export KPKG_REPO KPKG_CACHE KPKG_WORK KPKG_PREFIX
+
+    ran_build=
+    if [ -f "$recipe_dir/build.sh" ]; then
+        "$KPKG_SHELL" "$recipe_dir/build.sh" || exit 1
+        ran_build=1
+    fi
+    if [ -f "$recipe_dir/package.sh" ]; then
+        "$KPKG_SHELL" "$recipe_dir/package.sh" || exit 1
+        ran_build=1
+    fi
+    if [ -z "$ran_build" ]; then
+        echo "kpkg: recipe has no build.sh or package.sh: $pkg" >&2
+        exit 1
+    fi
+
+    if [ "$cmd" = build ]; then
+        echo "kpkg: built $pkgname $pkgver (staged in $pkgdir)"
+        exit 0
+    fi
+fi
+
+# --- install: copy payload and write the manifest ---------------------------
+if [ "$cmd" = install ]; then
+    mkdir -p "$KPKG_PREFIX/var/lib/kpkg" || exit 1
+    cp -R "$pkgdir/." "$KPKG_PREFIX/" || exit 1
+
+    manifest=$KPKG_PREFIX/var/lib/kpkg/$pkgname.files
+    tmp_manifest=$manifest.tmp
+    (cd "$pkgdir" && find . -type f -print) > "$tmp_manifest" || exit 1
+    : > "$manifest"
+    while read path; do
+        case $path in
+            ./*)
+                echo "${path#./}"
+                ;;
+            /*|../*|*/../*)
+                echo "kpkg: unsafe path in package: $path" >&2
+                exit 1
+                ;;
+            '')
+                :
+                ;;
+            *)
+                echo "$path"
+                ;;
+        esac
+    done < "$tmp_manifest" > "$manifest"
+    rm -f "$tmp_manifest"
+
+    echo "name=$pkgname" > "$KPKG_PREFIX/var/lib/kpkg/$pkgname.pkginfo"
+    echo "version=$pkgver" >> "$KPKG_PREFIX/var/lib/kpkg/$pkgname.pkginfo"
+    echo "kpkg: installed $pkgname $pkgver into $KPKG_PREFIX"
+    exit 0
+fi
+
+echo "kpkg: unknown command: $cmd" >&2
+echo "try: kpkg help" >&2
+exit 2

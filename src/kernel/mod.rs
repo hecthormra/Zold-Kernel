@@ -1,0 +1,166 @@
+//! Architecture-independent kernel entry sequence.
+//!
+//! `main.rs` only provides the exported `_start64` symbol that the assembly
+//! trampoline jumps to.  Everything after that lives here: validation of the
+//! Multiboot2 hand-off, the ordered bring-up of CPU, memory, interrupts and the
+//! first process.
+
+use crate::boot::{self, MULTIBOOT2_BOOT_MAGIC};
+use crate::fs::ufs2;
+use crate::{arch, bootstrap, console, cpu, drivers, interrupts, memory, println};
+
+pub const NAME: &str = "Zold-Kernel";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Run the full bootstrap sequence.  Never returns.
+pub fn boot(magic: u32, info_ptr: u32) -> ! {
+    console::init();
+
+    println!();
+    println!("{} {} — ZoldOS bootstrap", NAME, VERSION);
+    println!("-----------------------------------");
+    println!(
+        "[boot] Multiboot2 magic={:#010x} info={:#010x}",
+        magic, info_ptr
+    );
+
+    if magic != MULTIBOOT2_BOOT_MAGIC {
+        panic!("invalid Multiboot2 magic: {:#010x}", magic);
+    }
+
+    cpu::init();
+    println!("[boot] stage 1 alive: CPU initialized, serial + VGA online");
+
+    // SAFETY: GRUB supplied the info pointer together with the validated magic.
+    let boot_data = unsafe { boot::multiboot::load(info_ptr) }
+        .unwrap_or_else(|error| panic!("cannot parse Multiboot2 data: {:?}", error));
+    println!(
+        "[boot] loader={} mem_lower={} KiB mem_upper={} KiB regions={}",
+        boot_data.loader(),
+        boot_data.mem_lower_kib,
+        boot_data.mem_upper_kib,
+        boot_data.region_count
+    );
+
+    let mut available_bytes = 0u64;
+    for region in boot_data.memory_regions() {
+        if region.kind == boot::multiboot::MemoryKind::Available {
+            available_bytes = available_bytes.saturating_add(region.length);
+        }
+    }
+    println!(
+        "[mem] usable RAM reported by bootloader: {} MiB",
+        available_bytes / (1024 * 1024)
+    );
+
+    let frame_stats = memory::init(&boot_data)
+        .unwrap_or_else(|error| panic!("frame allocator init failed: {:?}", error));
+    println!(
+        "[mem] frames: total={} free={} used={} ({} MiB free)",
+        frame_stats.total_frames,
+        frame_stats.free_frames,
+        frame_stats.used_frames,
+        frame_stats.free_bytes() / (1024 * 1024)
+    );
+
+    let heap_stats =
+        memory::init_heap().unwrap_or_else(|error| panic!("heap init failed: {:?}", error));
+    println!(
+        "[mem] heap: {} KiB virtual at {:#018x}, used={} B",
+        heap_stats.total_bytes / 1024,
+        memory::heap::HEAP_BASE,
+        heap_stats.used_bytes
+    );
+
+    // Exercise the allocator before declaring the stage healthy.
+    let mut probe: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    for value in 0..128u64 {
+        probe.push(value);
+    }
+    let sum: u64 = probe.iter().copied().sum();
+    drop(probe);
+    if sum != 127 * 128 / 2 {
+        panic!("heap self-check failed: sum={}", sum);
+    }
+    println!("[mem] heap self-check: 128 allocations, sum={}", sum);
+
+    arch::x86_64::paging::remove_identity_map();
+    println!(
+        "[mem] low identity map removed; direct map active={}",
+        arch::x86_64::paging::direct_map_active()
+    );
+
+    // When the bootloader provided a linear framebuffer (zold-loader-efi
+    // GOP), render the console there instead of VGA text memory.
+    if let Some(framebuffer) = boot_data.framebuffer {
+        if console::init_framebuffer(&framebuffer) {
+            println!(
+                "[video] framebuffer {}x{} pitch={} bpp={} at {:#x}",
+                framebuffer.width,
+                framebuffer.height,
+                framebuffer.pitch,
+                framebuffer.bpp,
+                framebuffer.addr
+            );
+        }
+    }
+
+    let files = crate::fs::initramfs::init()
+        .unwrap_or_else(|error| panic!("initramfs parse failed: {:?}", error));
+    println!("[fs] initramfs ready: {} regular files", files);
+
+    match crate::fs::root::mount() {
+        Ok(info) => println!(
+            "[fs] UFS2 root mounted: {} MiB from {} frames, {} files, {} dirs, {} free blocks",
+            ufs2::DISK_BYTES / (1024 * 1024),
+            info.frames,
+            info.stats.files,
+            info.stats.directories,
+            info.stats.free_blocks
+        ),
+        Err(error) => panic!("UFS2 root mount failed: {:?}", error),
+    }
+    println!("[boot] stage 2 alive: memory manager + heap + initramfs + writable root");
+
+    interrupts::init();
+
+    // Prove that the timer really fires.
+    let before = drivers::pit::ticks();
+    drivers::pit::sleep_ms(100);
+    let after = drivers::pit::ticks();
+    if after <= before {
+        panic!("timer did not advance: {} -> {}", before, after);
+    }
+    println!(
+        "[irq] timer advanced {} -> {} ticks ({} ms uptime)",
+        before,
+        after,
+        drivers::pit::uptime_ms()
+    );
+
+    // Prove that the legacy syscall gate is installed and reports ENOSYS for an
+    // unknown number.  The real Linux ABI is exercised from ring 3 later.
+    let result: u64;
+    // SAFETY: the IDT gate is installed and the handler only writes RAX.
+    unsafe {
+        core::arch::asm!(
+            "int 0x80",
+            inlateout("rax") 9999u64 => result,
+            options(nostack, preserves_flags)
+        );
+    }
+    if result as i64 != crate::compat::linux::abi::ENOSYS {
+        panic!("syscall gate returned {:#x}, expected ENOSYS", result);
+    }
+    println!("[irq] int 0x80 gate returns ENOSYS for unknown syscalls");
+
+    println!("[boot] stage 3 alive: memory, GDT/TSS, IDT, PIC, PIT");
+
+    // USB is brought up after the timer and PIC: controller resets and
+    // enumeration waits use the PIT.  A machine without UHCI simply logs that
+    // USB is unavailable and continues booting.
+    drivers::usb::init();
+
+    // Hand off to the first kernel process: integrated self-tests and shell.
+    bootstrap::run()
+}

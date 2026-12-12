@@ -1,0 +1,28 @@
+[package]
+name = "zold-kernel"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "ZoldOS bootstrap kernel for x86_64"
+repository = "https://example.invalid/zoldos/zold-kernel"
+
+[[bin]]
+name = "zold-kernel"
+path = "src/main.rs"
+test = true
+bench = false
+
+[profile.dev]
+panic = "abort"
+opt-level = 0
+debug = true
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+debug = true
+codegen-units = 1
+lto = true
+
+[dependencies]
+# Intentionally empty. Zold-Kernel does not depend on external crates.

@@ -1,0 +1,1541 @@
+//! Native user-process loader and address-space bookkeeping.
+//!
+//! A process is loaded from the embedded initramfs, mapped with `PTE_USER`,
+//! entered with `iretq`, and runs until it invokes `exit`/`exit_group`.
+//!
+//! The kernel is still single-core and cooperative, but the loader now
+//! supports a small process stack so shells can use `fork`/`execve`/`wait4`:
+//! `fork` suspends the parent (pages unmapped, frames kept), runs the child
+//! on copied pages at the fork return point, then restores the parent with
+//! `wait4` status pending.  `execve` replaces the current image in place and
+//! preserves the fd table, cwd and jail root.  Open file descriptions and
+//! pipes live in a shared table so `dup`/`dup2` and forked children observe
+//! the same offsets, as POSIX requires.
+
+use super::abi::*;
+use super::elf::{self, ElfError, ElfImage};
+use crate::arch::x86_64::paging::{
+    self, PageTableError, PTE_NO_EXECUTE, PTE_PRESENT, PTE_USER, PTE_WRITABLE,
+};
+use crate::arch::x86_64::{enter_user_mode, enter_user_regs, exit_user_mode, UserRegs};
+use crate::boot::phys_to_virt;
+use crate::fs::{initramfs, root};
+use crate::interrupts::InterruptFrame;
+use crate::memory;
+use crate::memory::frame::PhysFrame;
+use crate::sync::SpinLock;
+use alloc::collections::VecDeque;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+pub const USER_STACK_TOP: u64 = 0x0000_0000_7FFF_0000;
+pub const USER_STACK_SIZE: u64 = 256 * 1024;
+pub const USER_PHDR_BASE: u64 = 0x0000_0000_003F_0000;
+pub const USER_HEAP_BASE: u64 = 0x0000_0000_0100_0000;
+pub const USER_MMAP_BASE: u64 = 0x0000_0000_0200_0000;
+pub const USER_MMAP_LIMIT: u64 = 0x0000_0000_7000_0000;
+
+const STACK_BOTTOM: u64 = USER_STACK_TOP - USER_STACK_SIZE;
+const PIPE_CAPACITY: usize = 64 * 1024;
+const MAX_FORK_DEPTH: u32 = 8;
+/// Exit code used to hand control back to the loader loop after fork/exec.
+const LOADER_SENTINEL: i32 = -1_000_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessError {
+    NotFound,
+    Elf(ElfError),
+    OutOfMemory,
+    Map(PageTableError),
+    StackOverflow,
+    InvalidExecutable,
+    Internal,
+}
+
+impl From<ElfError> for ProcessError {
+    fn from(value: ElfError) -> Self {
+        Self::Elf(value)
+    }
+}
+
+impl From<PageTableError> for ProcessError {
+    fn from(value: PageTableError) -> Self {
+        Self::Map(value)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared open-file descriptions and pipes
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+enum DescKind {
+    Stdin,
+    Stdout,
+    Stderr,
+    File { path: String, is_dir: bool },
+    PipeRead(usize),
+    PipeWrite(usize),
+}
+
+struct Desc {
+    kind: DescKind,
+    refs: usize,
+    offset: usize,
+    dir_index: usize,
+}
+
+struct Pipe {
+    buffer: VecDeque<u8>,
+}
+
+struct Tables {
+    descs: Vec<Desc>,
+    pipes: Vec<Pipe>,
+}
+
+impl Tables {
+    fn new() -> Self {
+        let mut tables = Self {
+            descs: Vec::new(),
+            pipes: Vec::new(),
+        };
+        tables.descs.push(Desc {
+            kind: DescKind::Stdin,
+            refs: 1,
+            offset: 0,
+            dir_index: 0,
+        });
+        tables.descs.push(Desc {
+            kind: DescKind::Stdout,
+            refs: 1,
+            offset: 0,
+            dir_index: 0,
+        });
+        tables.descs.push(Desc {
+            kind: DescKind::Stderr,
+            refs: 1,
+            offset: 0,
+            dir_index: 0,
+        });
+        tables
+    }
+
+    fn desc_ref(&mut self, id: usize) {
+        if let Some(desc) = self.descs.get_mut(id) {
+            desc.refs += 1;
+        }
+    }
+
+    fn desc_unref(&mut self, id: usize) {
+        if let Some(desc) = self.descs.get_mut(id) {
+            desc.refs = desc.refs.saturating_sub(1);
+        }
+    }
+
+    fn pipe_has_readers(&self, pipe: usize) -> bool {
+        self.descs
+            .iter()
+            .any(|d| d.refs > 0 && matches!(d.kind, DescKind::PipeRead(p) if p == pipe))
+    }
+
+    fn pipe_has_writers(&self, pipe: usize) -> bool {
+        self.descs
+            .iter()
+            .any(|d| d.refs > 0 && matches!(d.kind, DescKind::PipeWrite(p) if p == pipe))
+    }
+}
+
+static TABLES: SpinLock<Tables> = SpinLock::new(Tables {
+    descs: Vec::new(),
+    pipes: Vec::new(),
+});
+static CURRENT: SpinLock<Option<UserContext>> = SpinLock::new(None);
+static PENDING: SpinLock<Option<Pending>> = SpinLock::new(None);
+static NEXT_PID: AtomicU64 = AtomicU64::new(1);
+static FORK_DEPTH: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Clone, Copy, Debug)]
+struct PageRec {
+    virt: u64,
+    phys: u64,
+    flags: u64,
+    mapped: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FdKind {
+    Stdin,
+    Stdout,
+    Stderr,
+    File,
+    Dir,
+    PipeRead,
+    PipeWrite,
+}
+
+pub struct UserContext {
+    pages: Vec<PageRec>,
+    fds: Vec<Option<usize>>,
+    cwd: String,
+    root: String,
+    heap_start: u64,
+    heap_end: u64,
+    mmap_next: u64,
+    pub fs_base: u64,
+    pub pid: u64,
+    pub ppid: u64,
+    pending_wait: Option<(u64, i32)>,
+}
+
+enum Pending {
+    Exec {
+        path: String,
+        argv: Vec<String>,
+        envp: Vec<String>,
+    },
+    Fork {
+        child_regs: UserRegs,
+        parent_regs: UserRegs,
+        child_pages: Vec<PageRec>,
+        child_pid: u64,
+    },
+}
+
+struct Suspended {
+    ctx: UserContext,
+    regs: UserRegs,
+    child_pid: u64,
+}
+
+enum Enter {
+    Fresh(u64, u64),
+    Regs(UserRegs),
+}
+
+fn alloc_pid() -> u64 {
+    NEXT_PID.fetch_add(1, Ordering::SeqCst)
+}
+
+fn reset_tables() {
+    *TABLES.lock() = Tables::new();
+    NEXT_PID.store(1, Ordering::SeqCst);
+    FORK_DEPTH.store(0, Ordering::SeqCst);
+    *PENDING.lock() = None;
+}
+
+fn wait_for_interrupt() {
+    // SAFETY: enabling interrupts lets the PIT/keyboard refill buffers; the
+    // handler only touches device state, never this stack.
+    unsafe {
+        core::arch::asm!("sti; hlt; cli", options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// Load and execute `path` with `args`.  Returns the program's exit status.
+pub fn run(path: &str, args: &[&str]) -> Result<i32, ProcessError> {
+    run_with_env(path, args, &[])
+}
+
+/// Load and execute `path` with `args` and `envp` (each `"KEY=value"`).
+pub fn run_with_env(path: &str, args: &[&str], envp: &[&str]) -> Result<i32, ProcessError> {
+    if !initramfs::is_ready() {
+        initramfs::init().map_err(|_| ProcessError::InvalidExecutable)?;
+    }
+    reset_tables();
+
+    let mut argv: Vec<String> = Vec::with_capacity(args.len() + 1);
+    argv.push(String::from(path));
+    argv.extend(args.iter().map(|arg| String::from(*arg)));
+    let env_owned: Vec<String> = envp.iter().map(|entry| String::from(*entry)).collect();
+
+    let mut ctx = UserContext::new(alloc_pid(), 0);
+    let (entry, stack) = ctx.load_image(path, &argv, &env_owned)?;
+    *CURRENT.lock() = Some(ctx);
+
+    let mut suspended: Vec<Suspended> = Vec::new();
+    let mut enter = Enter::Fresh(entry, stack);
+
+    loop {
+        let status = {
+            let fs_base = CURRENT
+                .lock()
+                .as_ref()
+                .map(|context| context.fs_base)
+                .unwrap_or(0);
+            super::set_fs_base(fs_base);
+            // SAFETY: the current context's pages are mapped with PTE_USER.
+            match enter {
+                Enter::Fresh(entry, stack) => unsafe { enter_user_mode(entry, stack) },
+                Enter::Regs(ref regs) => unsafe { enter_user_regs(regs) },
+            }
+        };
+
+        if let Some(pending) = PENDING.lock().take() {
+            match pending {
+                Pending::Exec { path, argv, envp } => {
+                    let mut context = CURRENT
+                        .lock()
+                        .take()
+                        .ok_or(ProcessError::Internal)?;
+                    context.release_pages();
+                    context.heap_end = context.heap_start;
+                    context.mmap_next = USER_MMAP_BASE;
+                    context.fs_base = 0;
+                    context.pending_wait = None;
+                    let (entry, stack) = context.load_image(&path, &argv, &envp)?;
+                    *CURRENT.lock() = Some(context);
+                    enter = Enter::Fresh(entry, stack);
+                    continue;
+                }
+                Pending::Fork {
+                    child_regs,
+                    parent_regs,
+                    child_pages,
+                    child_pid,
+                } => {
+                    let mut parent = CURRENT
+                        .lock()
+                        .take()
+                        .ok_or(ProcessError::Internal)?;
+                    parent.unmap_all_pages();
+                    FORK_DEPTH.fetch_add(1, Ordering::SeqCst);
+                    let child = parent.fork_child(child_pages, child_pid)?;
+                    suspended.push(Suspended {
+                        ctx: parent,
+                        regs: parent_regs,
+                        child_pid,
+                    });
+                    *CURRENT.lock() = Some(child);
+                    enter = Enter::Regs(child_regs);
+                    continue;
+                }
+            }
+        }
+
+        let mut context = CURRENT.lock().take().ok_or(ProcessError::Internal)?;
+        if let Some(mut parent) = suspended.pop() {
+            // Child finished: free its pages, restore the parent, and let its
+            // next wait4 collect the status.
+            context.release_all();
+            super::set_fs_base(0);
+            parent.ctx.remap_all_pages()?;
+            parent.ctx.pending_wait = Some((parent.child_pid, status));
+            let mut regs = parent.regs;
+            regs.rax = parent.child_pid;
+            FORK_DEPTH.fetch_sub(1, Ordering::SeqCst);
+            *CURRENT.lock() = Some(parent.ctx);
+            enter = Enter::Regs(regs);
+            continue;
+        }
+
+        context.release_all();
+        super::set_fs_base(0);
+        return Ok(status);
+    }
+}
+
+/// Terminate the active user process.
+pub fn exit(code: i32) -> ! {
+    // SAFETY: called only from the syscall dispatcher for an active process.
+    unsafe { exit_user_mode(code) }
+}
+
+/// Request `execve`: replace the current image, preserving fds/cwd/root.
+/// Never returns to the syscall handler.
+pub fn request_exec(path: String, argv: Vec<String>, envp: Vec<String>) -> ! {
+    *PENDING.lock() = Some(Pending::Exec { path, argv, envp });
+    // SAFETY: called only from the syscall dispatcher for an active process.
+    unsafe { exit_user_mode(LOADER_SENTINEL) }
+}
+
+/// Snapshot registers from an interrupt frame (fork return point).
+pub fn regs_from_frame(frame: &InterruptFrame) -> UserRegs {
+    UserRegs {
+        rip: frame.rip,
+        rsp: frame.rsp,
+        rax: frame.rax,
+        rbx: frame.rbx,
+        rcx: frame.rcx,
+        rdx: frame.rdx,
+        rsi: frame.rsi,
+        rdi: frame.rdi,
+        rbp: frame.rbp,
+        r8: frame.r8,
+        r9: frame.r9,
+        r10: frame.r10,
+        r11: frame.r11,
+        r12: frame.r12,
+        r13: frame.r13,
+        r14: frame.r14,
+        r15: frame.r15,
+    }
+}
+
+/// Fork the active process.  On success this never returns to the syscall
+/// handler: the loader suspends the parent and resumes the child with
+/// `rax = 0`.  Errors (depth limit, OOM) are returned to the parent instead.
+pub fn try_fork(frame: &InterruptFrame) -> Result<(), i64> {
+    if FORK_DEPTH.load(Ordering::SeqCst) >= MAX_FORK_DEPTH {
+        return Err(EAGAIN);
+    }
+
+    let mut parent_regs = regs_from_frame(frame);
+    let child_pid = alloc_pid();
+    parent_regs.rax = child_pid;
+
+    let mut child_regs = regs_from_frame(frame);
+    child_regs.rax = 0;
+
+    let child_pages = {
+        let guard = CURRENT.lock();
+        let context = guard.as_ref().ok_or(ENOSYS)?;
+        let mut copied: Vec<PageRec> = Vec::with_capacity(context.pages.len());
+        for rec in &context.pages {
+            let frame = memory::allocate_frame().ok_or(ENOMEM)?;
+            let phys = frame.start_address();
+            // SAFETY: both frames are direct-mapped; the source is owned by
+            // the parent and the destination was just allocated.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    phys_to_virt(rec.phys) as *const u8,
+                    phys_to_virt(phys) as *mut u8,
+                    PAGE_SIZE as usize,
+                );
+            }
+            copied.push(PageRec {
+                virt: rec.virt,
+                phys,
+                flags: rec.flags,
+                mapped: false,
+            });
+        }
+        copied
+    };
+
+    *PENDING.lock() = Some(Pending::Fork {
+        child_regs,
+        parent_regs,
+        child_pages,
+        child_pid,
+    });
+    // SAFETY: called only from the syscall dispatcher for an active process.
+    unsafe { exit_user_mode(LOADER_SENTINEL) }
+}
+
+/// Run a closure with the active process context.
+pub fn with_context<R>(f: impl FnOnce(&mut UserContext) -> R) -> Result<R, i64> {
+    let mut guard = CURRENT.lock();
+    let context = guard.as_mut().ok_or(ENOSYS)?;
+    Ok(f(context))
+}
+
+/// Validate that `path` names a loadable ELF for the active process.
+///
+/// `execve` must fail synchronously for missing or non-ELF images: the
+/// loader loop cannot report an error once the current image has been
+/// replaced, so the dispatcher checks here first and only then requests the
+/// (infallible-after-validation, apart from OOM) image replacement.
+pub fn validate_exec(path: &str) -> Result<(), i64> {
+    let resolved = with_context(|context| context.resolve(path))?;
+    let (data, _mode) = root::find(resolved.as_str()).ok_or(ENOENT)?;
+    elf::parse(&data).map(|_| ()).map_err(|_| ENOEXEC)
+}
+
+impl UserContext {
+    fn new(pid: u64, ppid: u64) -> Self {
+        let mut fds: Vec<Option<usize>> = Vec::new();
+        fds.push(Some(0));
+        fds.push(Some(1));
+        fds.push(Some(2));
+        Self {
+            pages: Vec::new(),
+            fds,
+            cwd: String::from("/"),
+            root: String::new(),
+            heap_start: USER_HEAP_BASE,
+            heap_end: USER_HEAP_BASE,
+            mmap_next: USER_MMAP_BASE,
+            fs_base: 0,
+            pid,
+            ppid,
+            pending_wait: None,
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Path resolution (cwd + jail root)
+    // ------------------------------------------------------------------
+
+    /// Resolve `path` to an initramfs-relative path, honouring cwd and root.
+    pub fn resolve(&self, path: &str) -> String {
+        let mut comps: Vec<String> = Vec::new();
+        let root_comps: Vec<&str> = self
+            .root
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .collect();
+        let floor = root_comps.len();
+        for part in &root_comps {
+            comps.push(String::from(*part));
+        }
+        if !path.starts_with('/') {
+            for part in self.cwd.split('/').filter(|part| !part.is_empty()) {
+                comps.push(String::from(part));
+            }
+        }
+        for part in path.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    if comps.len() > floor {
+                        comps.pop();
+                    }
+                }
+                other => comps.push(String::from(other)),
+            }
+        }
+        comps.join("/")
+    }
+
+    fn user_absolute(&self, init_path: &str) -> String {
+        let stripped = if self.root.is_empty() {
+            init_path
+        } else {
+            init_path
+                .strip_prefix(self.root.as_str())
+                .and_then(|rest| rest.strip_prefix('/'))
+                .unwrap_or(init_path)
+        };
+        if stripped.is_empty() {
+            String::from("/")
+        } else {
+            let mut out = String::from("/");
+            out.push_str(stripped);
+            out
+        }
+    }
+
+    fn is_dir_init(&self, init_path: &str) -> bool {
+        if init_path.is_empty() || init_path == self.root {
+            return true;
+        }
+        root::is_dir(init_path)
+    }
+
+    pub fn chdir(&mut self, path: &str) -> Result<(), i64> {
+        let resolved = self.resolve(path);
+        if root::lookup(resolved.as_str()).map(|meta| meta.is_file()).unwrap_or(false) {
+            return Err(ENOTDIR);
+        }
+        if !self.is_dir_init(resolved.as_str()) {
+            return Err(ENOENT);
+        }
+        self.cwd = self.user_absolute(resolved.as_str());
+        Ok(())
+    }
+
+    pub fn fchdir(&mut self, fd: u64) -> Result<(), i64> {
+        let kind = self.fd_kind(fd)?;
+        if kind != FdKind::Dir {
+            return Err(ENOTDIR);
+        }
+        let path = {
+            let tables = TABLES.lock();
+            let id = self.fd_desc(fd)?;
+            match &tables.descs[id].kind {
+                DescKind::File { path, .. } => path.clone(),
+                _ => return Err(ENOTDIR),
+            }
+        };
+        if !self.is_dir_init(path.as_str()) {
+            return Err(ENOENT);
+        }
+        self.cwd = self.user_absolute(path.as_str());
+        Ok(())
+    }
+
+    pub fn getcwd(&self) -> String {
+        self.cwd.clone()
+    }
+
+    /// Jail: confine all future path resolution under `path` (like chroot).
+    pub fn jail(&mut self, path: &str) -> Result<(), i64> {
+        let resolved = self.resolve(path);
+        if root::lookup(resolved.as_str()).map(|meta| meta.is_file()).unwrap_or(false) {
+            return Err(ENOTDIR);
+        }
+        if !self.is_dir_init(resolved.as_str()) {
+            return Err(ENOENT);
+        }
+        self.root = resolved;
+        self.cwd = String::from("/");
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // Image loading
+    // ------------------------------------------------------------------
+
+    fn load_image(
+        &mut self,
+        execfn: &str,
+        argv: &[String],
+        envp: &[String],
+    ) -> Result<(u64, u64), ProcessError> {
+        let resolved = self.resolve(execfn);
+        let (data, _mode) = root::find(resolved.as_str()).ok_or(ProcessError::NotFound)?;
+        let image = elf::parse(&data)?;
+        self.load_segments(&data, &image)?;
+        self.map_stack()?;
+        let phdr = self.map_program_headers(&data, &image)?;
+        let argv_refs: Vec<&str> = argv.iter().map(|arg| arg.as_str()).collect();
+        let env_refs: Vec<&str> = envp.iter().map(|entry| entry.as_str()).collect();
+        let stack = self.build_stack(execfn, &argv_refs, &env_refs, &image, phdr)?;
+        Ok((image.entry, stack))
+    }
+
+    fn load_segments(&mut self, data: &[u8], image: &ElfImage) -> Result<(), ProcessError> {
+        for segment in &image.segments {
+            let start = segment.vaddr & !(PAGE_SIZE - 1);
+            let end = (segment.vaddr + segment.memsz + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+            if end <= start || end > STACK_BOTTOM {
+                return Err(ProcessError::InvalidExecutable);
+            }
+            for page in (start..end).step_by(PAGE_SIZE as usize) {
+                self.ensure_page(page, !segment.executable())?;
+            }
+        }
+
+        for segment in &image.segments {
+            for index in 0..segment.filesz {
+                let offset = segment.offset + index;
+                let byte = *data.get(offset as usize).ok_or(ProcessError::InvalidExecutable)?;
+                self.write_byte(segment.vaddr + index, byte)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn map_stack(&mut self) -> Result<(), ProcessError> {
+        for page in (STACK_BOTTOM..USER_STACK_TOP).step_by(PAGE_SIZE as usize) {
+            self.ensure_page(page, true)?;
+        }
+        Ok(())
+    }
+
+    fn map_program_headers(
+        &mut self,
+        data: &[u8],
+        image: &ElfImage,
+    ) -> Result<u64, ProcessError> {
+        let bytes = image
+            .program_header_bytes(data)
+            .ok_or(ProcessError::InvalidExecutable)?;
+        let pages = bytes.len().div_ceil(PAGE_SIZE as usize);
+        if USER_PHDR_BASE + pages as u64 * PAGE_SIZE > 0x40_0000 {
+            return Err(ProcessError::InvalidExecutable);
+        }
+        for index in 0..pages {
+            self.ensure_page(USER_PHDR_BASE + index as u64 * PAGE_SIZE, true)?;
+        }
+        for (index, &byte) in bytes.iter().enumerate() {
+            self.write_byte(USER_PHDR_BASE + index as u64, byte)?;
+        }
+        Ok(USER_PHDR_BASE)
+    }
+
+    fn ensure_page(&mut self, virt: u64, no_execute: bool) -> Result<(), ProcessError> {
+        if paging::translate_user(virt).is_some() {
+            return Ok(());
+        }
+        let frame = memory::allocate_frame().ok_or(ProcessError::OutOfMemory)?;
+        // SAFETY: the frame was just allocated and is direct-mapped.
+        unsafe {
+            core::ptr::write_bytes(phys_to_virt(frame.start_address()) as *mut u8, 0, PAGE_SIZE as usize);
+        }
+        let mut flags = PTE_PRESENT | PTE_USER | PTE_WRITABLE;
+        if no_execute && crate::cpu::nx_enabled() {
+            flags |= PTE_NO_EXECUTE;
+        }
+        if let Err(error) = paging::map_page(virt, frame.start_address(), flags) {
+            let _ = memory::deallocate_frame(frame);
+            return Err(ProcessError::Map(error));
+        }
+        self.pages.push(PageRec {
+            virt,
+            phys: frame.start_address(),
+            flags,
+            mapped: true,
+        });
+        Ok(())
+    }
+
+    fn write_byte(&self, virt: u64, byte: u8) -> Result<(), ProcessError> {
+        let phys = paging::translate_user(virt).ok_or(ProcessError::InvalidExecutable)?;
+        // SAFETY: `translate_user` validated the mapping and the direct map
+        // aliases the user frame.
+        unsafe { core::ptr::write_volatile(phys_to_virt(phys) as *mut u8, byte) };
+        Ok(())
+    }
+
+    fn write_bytes(&self, mut virt: u64, bytes: &[u8]) -> Result<(), ProcessError> {
+        for &byte in bytes {
+            self.write_byte(virt, byte)?;
+            virt += 1;
+        }
+        Ok(())
+    }
+
+    fn write_u64(&self, virt: u64, value: u64) -> Result<(), ProcessError> {
+        self.write_bytes(virt, &value.to_le_bytes())
+    }
+
+    fn unmap_all_pages(&mut self) {
+        for rec in &mut self.pages {
+            if rec.mapped {
+                let _ = paging::unmap_page(rec.virt);
+                rec.mapped = false;
+            }
+        }
+    }
+
+    fn remap_all_pages(&mut self) -> Result<(), ProcessError> {
+        for rec in &mut self.pages {
+            if !rec.mapped {
+                paging::map_page(rec.virt, rec.phys, rec.flags)?;
+                rec.mapped = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn release_pages(&mut self) {
+        for rec in self.pages.drain(..) {
+            if rec.mapped {
+                let _ = paging::unmap_page(rec.virt);
+            }
+            if let Some(frame) = PhysFrame::from_address(rec.phys) {
+                let _ = memory::deallocate_frame(frame);
+            }
+        }
+    }
+
+    fn close_all_fds(&mut self) {
+        let mut tables = TABLES.lock();
+        for slot in self.fds.drain(..) {
+            if let Some(id) = slot {
+                tables.desc_unref(id);
+            }
+        }
+    }
+
+    fn release_all(&mut self) {
+        self.release_pages();
+        self.close_all_fds();
+    }
+
+    fn fork_child(
+        &mut self,
+        mut child_pages: Vec<PageRec>,
+        child_pid: u64,
+    ) -> Result<UserContext, ProcessError> {
+        for rec in &mut child_pages {
+            paging::map_page(rec.virt, rec.phys, rec.flags)?;
+            rec.mapped = true;
+        }
+        {
+            let mut tables = TABLES.lock();
+            for slot in &self.fds {
+                if let Some(id) = slot {
+                    tables.desc_ref(*id);
+                }
+            }
+        }
+        Ok(UserContext {
+            pages: child_pages,
+            fds: self.fds.clone(),
+            cwd: self.cwd.clone(),
+            root: self.root.clone(),
+            heap_start: self.heap_start,
+            heap_end: self.heap_end,
+            mmap_next: self.mmap_next,
+            fs_base: self.fs_base,
+            pid: child_pid,
+            ppid: self.pid,
+            pending_wait: None,
+        })
+    }
+
+    // ------------------------------------------------------------------
+    // Initial stack
+    // ------------------------------------------------------------------
+
+    fn build_stack(
+        &mut self,
+        execfn: &str,
+        argv: &[&str],
+        envp: &[&str],
+        image: &ElfImage,
+        phdr: u64,
+    ) -> Result<u64, ProcessError> {
+        let mut sp = USER_STACK_TOP - 16;
+        let mut pointers: Vec<u64> = Vec::with_capacity(argv.len());
+        for arg in argv.iter().rev() {
+            let bytes = arg.as_bytes();
+            sp = sp
+                .checked_sub(bytes.len() as u64 + 1)
+                .ok_or(ProcessError::StackOverflow)?;
+            if sp < STACK_BOTTOM {
+                return Err(ProcessError::StackOverflow);
+            }
+            self.write_bytes(sp, bytes)?;
+            self.write_byte(sp + bytes.len() as u64, 0)?;
+            pointers.push(sp);
+        }
+        pointers.reverse();
+        if pointers.is_empty() {
+            return Err(ProcessError::InvalidExecutable);
+        }
+
+        let mut env_pointers: Vec<u64> = Vec::with_capacity(envp.len());
+        for entry in envp.iter().rev() {
+            let bytes = entry.as_bytes();
+            sp = sp
+                .checked_sub(bytes.len() as u64 + 1)
+                .ok_or(ProcessError::StackOverflow)?;
+            if sp < STACK_BOTTOM {
+                return Err(ProcessError::StackOverflow);
+            }
+            self.write_bytes(sp, bytes)?;
+            self.write_byte(sp + bytes.len() as u64, 0)?;
+            env_pointers.push(sp);
+        }
+        env_pointers.reverse();
+
+        let platform = b"x86_64\0";
+        sp = sp
+            .checked_sub(platform.len() as u64)
+            .ok_or(ProcessError::StackOverflow)?;
+        if sp < STACK_BOTTOM {
+            return Err(ProcessError::StackOverflow);
+        }
+        self.write_bytes(sp, platform)?;
+        let platform_ptr = sp;
+
+        sp = sp.checked_sub(16).ok_or(ProcessError::StackOverflow)?;
+        if sp < STACK_BOTTOM {
+            return Err(ProcessError::StackOverflow);
+        }
+        let random_ptr = sp;
+        let seed = crate::drivers::pit::ticks()
+            ^ (USER_STACK_TOP << 1)
+            ^ (image.entry << 7);
+        let mut random = seed;
+        for index in 0..16 {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            self.write_byte(random_ptr + index, random as u8)?;
+        }
+
+        sp &= !0xF;
+        let auxv: [(u64, u64); 17] = [
+            (AT_PHDR, phdr),
+            (AT_PHENT, elf::PHDR_SIZE as u64),
+            (AT_PHNUM, image.phnum as u64),
+            (AT_PAGESZ, PAGE_SIZE),
+            (AT_BASE, 0),
+            (AT_FLAGS, 0),
+            (AT_ENTRY, image.entry),
+            (AT_UID, 0),
+            (AT_EUID, 0),
+            (AT_GID, 0),
+            (AT_EGID, 0),
+            (AT_SECURE, 0),
+            (AT_RANDOM, random_ptr),
+            (AT_EXECFN, pointers[0]),
+            (AT_PLATFORM, platform_ptr),
+            (AT_HWCAP, 0),
+            (AT_CLKTCK, crate::drivers::pit::TICK_HZ),
+        ];
+
+        let total = 8
+            + 8 * (argv.len() as u64 + 1)
+            + 8 * (envp.len() as u64 + 1)
+            + 16 * (auxv.len() as u64 + 1);
+        let base = sp
+            .checked_sub(total)
+            .ok_or(ProcessError::StackOverflow)?
+            & !0xF;
+        if base < STACK_BOTTOM {
+            return Err(ProcessError::StackOverflow);
+        }
+
+        let mut cursor = base;
+        self.write_u64(cursor, argv.len() as u64)?;
+        cursor += 8;
+        for &pointer in &pointers {
+            self.write_u64(cursor, pointer)?;
+            cursor += 8;
+        }
+        self.write_u64(cursor, 0)?; // argv terminator
+        cursor += 8;
+        for &pointer in &env_pointers {
+            self.write_u64(cursor, pointer)?;
+            cursor += 8;
+        }
+        self.write_u64(cursor, 0)?; // envp terminator
+        cursor += 8;
+        for &(key, value) in &auxv {
+            self.write_u64(cursor, key)?;
+            self.write_u64(cursor + 8, value)?;
+            cursor += 16;
+        }
+        self.write_u64(cursor, AT_NULL)?;
+        self.write_u64(cursor + 8, 0)?;
+
+        let _ = execfn;
+        Ok(base)
+    }
+
+    // ------------------------------------------------------------------
+    // File descriptors
+    // ------------------------------------------------------------------
+
+    pub fn open(&mut self, path: &str, flags: u64) -> Result<u64, i64> {
+        let resolved = self.resolve(path);
+        let writable = flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC) != 0;
+
+        let mut meta = root::lookup(resolved.as_str());
+        if meta.is_none() {
+            if flags & O_CREAT == 0 {
+                return Err(ENOENT);
+            }
+            if !root::is_mounted() {
+                return Err(EROFS);
+            }
+            root::create(resolved.as_str(), 0o644).map_err(map_ufs_error)?;
+            meta = root::lookup(resolved.as_str());
+        } else if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
+            return Err(EEXIST);
+        }
+
+        let Some(meta) = meta else {
+            return Err(ENOENT);
+        };
+        let is_dir = meta.is_dir();
+        if flags & O_DIRECTORY != 0 && !is_dir {
+            return Err(ENOTDIR);
+        }
+        if writable && is_dir {
+            return Err(EISDIR);
+        }
+        if writable && flags & O_TRUNC != 0 {
+            root::truncate(resolved.as_str()).map_err(map_ufs_error)?;
+        }
+        let start_offset = if flags & O_APPEND != 0 {
+            root::lookup(resolved.as_str())
+                .map(|meta| meta.size as usize)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+
+        let id = {
+            let mut tables = TABLES.lock();
+            tables.descs.push(Desc {
+                kind: DescKind::File {
+                    path: resolved,
+                    is_dir,
+                },
+                refs: 1,
+                offset: start_offset,
+                dir_index: 0,
+            });
+            tables.descs.len() - 1
+        };
+        Ok(self.alloc_fd(id)?)
+    }
+
+    pub fn has_fd(&self, fd: u64) -> bool {
+        self.fds
+            .get(fd as usize)
+            .map(|slot| slot.is_some())
+            .unwrap_or(false)
+    }
+
+    fn fd_desc(&self, fd: u64) -> Result<usize, i64> {
+        self.fds
+            .get(fd as usize)
+            .copied()
+            .flatten()
+            .ok_or(EBADF)
+    }
+
+    pub fn fd_kind(&self, fd: u64) -> Result<FdKind, i64> {
+        let id = self.fd_desc(fd)?;
+        let tables = TABLES.lock();
+        Ok(match &tables.descs[id].kind {
+            DescKind::Stdin => FdKind::Stdin,
+            DescKind::Stdout => FdKind::Stdout,
+            DescKind::Stderr => FdKind::Stderr,
+            DescKind::File { is_dir: true, .. } => FdKind::Dir,
+            DescKind::File { .. } => FdKind::File,
+            DescKind::PipeRead(_) => FdKind::PipeRead,
+            DescKind::PipeWrite(_) => FdKind::PipeWrite,
+        })
+    }
+
+    fn alloc_fd(&mut self, id: usize) -> Result<u64, i64> {
+        for (index, slot) in self.fds.iter_mut().enumerate() {
+            if slot.is_none() {
+                *slot = Some(id);
+                return Ok(index as u64);
+            }
+        }
+        if self.fds.len() >= 1024 {
+            return Err(EMFILE);
+        }
+        self.fds.push(Some(id));
+        Ok((self.fds.len() - 1) as u64)
+    }
+
+    pub fn close(&mut self, fd: u64) -> Result<(), i64> {
+        let slot = self
+            .fds
+            .get_mut(fd as usize)
+            .ok_or(EBADF)?;
+        let id = slot.take().ok_or(EBADF)?;
+        TABLES.lock().desc_unref(id);
+        Ok(())
+    }
+
+    pub fn dup(&mut self, fd: u64) -> Result<u64, i64> {
+        let id = self.fd_desc(fd)?;
+        TABLES.lock().desc_ref(id);
+        self.alloc_fd(id)
+    }
+
+    pub fn dup2(&mut self, oldfd: u64, newfd: u64) -> Result<u64, i64> {
+        let id = self.fd_desc(oldfd)?;
+        if oldfd == newfd {
+            return Ok(newfd);
+        }
+        if (newfd as usize) >= self.fds.len() {
+            if newfd as usize >= 1024 {
+                return Err(EBADF);
+            }
+            self.fds.resize(newfd as usize + 1, None);
+        }
+        if let Some(existing) = self.fds[newfd as usize].take() {
+            TABLES.lock().desc_unref(existing);
+        }
+        TABLES.lock().desc_ref(id);
+        self.fds[newfd as usize] = Some(id);
+        Ok(newfd)
+    }
+
+    pub fn pipe(&mut self) -> Result<(u64, u64), i64> {
+        let (read_id, write_id) = {
+            let mut tables = TABLES.lock();
+            tables.pipes.push(Pipe {
+                buffer: VecDeque::new(),
+            });
+            let pipe = tables.pipes.len() - 1;
+            tables.descs.push(Desc {
+                kind: DescKind::PipeRead(pipe),
+                refs: 1,
+                offset: 0,
+                dir_index: 0,
+            });
+            let read_id = tables.descs.len() - 1;
+            tables.descs.push(Desc {
+                kind: DescKind::PipeWrite(pipe),
+                refs: 1,
+                offset: 0,
+                dir_index: 0,
+            });
+            let write_id = tables.descs.len() - 1;
+            (read_id, write_id)
+        };
+        let read_fd = self.alloc_fd(read_id)?;
+        let write_fd = self.alloc_fd(write_id)?;
+        Ok((read_fd, write_fd))
+    }
+
+    pub fn read_fd(&mut self, fd: u64, buffer: &mut [u8]) -> Result<usize, i64> {
+        let id = self.fd_desc(fd)?;
+        let (kind, path, offset, is_dir) = {
+            let tables = TABLES.lock();
+            let desc = &tables.descs[id];
+            let (path, is_dir) = match &desc.kind {
+                DescKind::File { path, is_dir } => (path.clone(), *is_dir),
+                _ => (String::new(), false),
+            };
+            (desc.kind.clone(), path, desc.offset, is_dir)
+        };
+        match kind {
+            DescKind::File { .. } => {
+                if is_dir {
+                    return Err(EISDIR);
+                }
+                let count = root::read_at(path.as_str(), offset as u64, buffer)
+                    .map_err(map_ufs_error)?;
+                let mut tables = TABLES.lock();
+                tables.descs[id].offset += count;
+                Ok(count)
+            }
+            DescKind::PipeRead(pipe) => loop {
+                {
+                    let mut tables = TABLES.lock();
+                    if let Some(byte_count) = {
+                        let pipe_buf = &mut tables.pipes[pipe].buffer;
+                        let count = buffer.len().min(pipe_buf.len());
+                        for slot in &mut buffer[..count] {
+                            *slot = pipe_buf.pop_front().unwrap_or(0);
+                        }
+                        if count > 0 {
+                            Some(count)
+                        } else {
+                            None
+                        }
+                    } {
+                        return Ok(byte_count);
+                    }
+                    if !tables.pipe_has_writers(pipe) {
+                        return Ok(0);
+                    }
+                }
+                wait_for_interrupt();
+            },
+            _ => Err(EBADF),
+        }
+    }
+
+    pub fn write_fd(&mut self, fd: u64, buffer: &[u8]) -> Result<usize, i64> {
+        let id = self.fd_desc(fd)?;
+        let (kind, offset) = {
+            let tables = TABLES.lock();
+            (tables.descs[id].kind.clone(), tables.descs[id].offset)
+        };
+        match kind {
+            DescKind::PipeWrite(pipe) => loop {
+                let mut tables = TABLES.lock();
+                if !tables.pipe_has_readers(pipe) {
+                    return Err(EPIPE);
+                }
+                let pipe_buf = &mut tables.pipes[pipe].buffer;
+                let space = PIPE_CAPACITY.saturating_sub(pipe_buf.len());
+                if space == 0 {
+                    drop(tables);
+                    wait_for_interrupt();
+                    continue;
+                }
+                let count = buffer.len().min(space);
+                for &byte in &buffer[..count] {
+                    pipe_buf.push_back(byte);
+                }
+                return Ok(count);
+            },
+            DescKind::File { path, is_dir } => {
+                if is_dir {
+                    return Err(EISDIR);
+                }
+                let count = root::write_at(path.as_str(), offset as u64, buffer)
+                    .map_err(map_ufs_error)?;
+                TABLES.lock().descs[id].offset += count;
+                Ok(count)
+            }
+            _ => Err(EBADF),
+        }
+    }
+
+    pub fn lseek(&mut self, fd: u64, offset: i64, whence: u64) -> Result<u64, i64> {
+        let id = self.fd_desc(fd)?;
+        let (is_dir, path, current_offset) = {
+            let tables = TABLES.lock();
+            let desc = &tables.descs[id];
+            match &desc.kind {
+                DescKind::File { path, is_dir } => (*is_dir, path.clone(), desc.offset),
+                _ => return Err(ESPIPE),
+            }
+        };
+        if is_dir {
+            if whence != SEEK_SET || offset != 0 {
+                return Err(EINVAL);
+            }
+            TABLES.lock().descs[id].dir_index = 0;
+            return Ok(0);
+        }
+        let base = match whence {
+            SEEK_SET => 0i64,
+            SEEK_CUR => current_offset as i64,
+            SEEK_END => root::lookup(path.as_str())
+                .map(|meta| meta.size as i64)
+                .unwrap_or(0),
+            _ => return Err(EINVAL),
+        };
+        let next = base.checked_add(offset).ok_or(EINVAL)?;
+        if next < 0 {
+            return Err(EINVAL);
+        }
+        TABLES.lock().descs[id].offset = next as usize;
+        Ok(next as u64)
+    }
+
+    pub fn fstat(&mut self, fd: u64, stat: &mut Stat) -> Result<(), i64> {
+        let id = self.fd_desc(fd)?;
+        let kind = {
+            let tables = TABLES.lock();
+            tables.descs[id].kind.clone()
+        };
+        match kind {
+            DescKind::File { path, .. } => fill_stat(stat, path.as_str()),
+            DescKind::PipeRead(_) | DescKind::PipeWrite(_) => {
+                *stat = Stat::empty();
+                stat.st_mode = S_IFIFO | 0o644;
+                stat.st_nlink = 1;
+                Ok(())
+            }
+            _ => {
+                *stat = Stat::empty();
+                stat.st_mode = S_IFCHR | 0o666;
+                stat.st_nlink = 1;
+                Ok(())
+            }
+        }
+    }
+
+    pub fn stat_path(&mut self, path: &str, stat: &mut Stat) -> Result<(), i64> {
+        let resolved = self.resolve(path);
+        fill_stat(stat, resolved.as_str())
+    }
+
+    pub fn access_path(&mut self, path: &str) -> Result<(), i64> {
+        let resolved = self.resolve(path);
+        if root::lookup(resolved.as_str()).is_some() {
+            Ok(())
+        } else {
+            Err(ENOENT)
+        }
+    }
+
+    pub fn mkdir_path(&mut self, path: &str, mode: u32) -> Result<(), i64> {
+        let resolved = self.resolve(path);
+        root::mkdir(resolved.as_str(), (mode & 0o7777) as u16).map_err(map_ufs_error)
+    }
+
+    pub fn unlink_path(&mut self, path: &str, flags: u64) -> Result<(), i64> {
+        let resolved = self.resolve(path);
+        if flags & AT_REMOVEDIR != 0 {
+            match root::lookup(resolved.as_str()) {
+                Some(meta) if meta.is_dir() => {}
+                Some(_) => return Err(ENOTDIR),
+                None => return Err(ENOENT),
+            }
+        }
+        root::unlink(resolved.as_str()).map_err(map_ufs_error)
+    }
+
+    pub fn getdents(&mut self, fd: u64, buffer: &mut [u8]) -> Result<usize, i64> {
+        let id = self.fd_desc(fd)?;
+        let (path, start) = {
+            let tables = TABLES.lock();
+            match &tables.descs[id].kind {
+                DescKind::File { path, is_dir: true } => {
+                    (path.clone(), tables.descs[id].dir_index)
+                }
+                DescKind::File { .. } => return Err(ENOTDIR),
+                _ => return Err(ENOTDIR),
+            }
+        };
+        let entries = root::list_dir(path.as_str());
+        let mut written = 0usize;
+        let mut index = start;
+        for (position, (name, is_dir)) in entries.iter().enumerate().skip(start) {
+            let name_bytes = name.as_bytes();
+            let record_len = (19 + name_bytes.len() + 1 + 7) & !7;
+            if written + record_len > buffer.len() {
+                break;
+            }
+            let header = Dirent64Header {
+                d_ino: position as u64 + 1,
+                d_off: position as i64 + 1,
+                d_reclen: record_len as u16,
+                d_type: if *is_dir { DT_DIR } else { DT_REG },
+            };
+            // SAFETY: the header is plain-old-data and the destination slice is
+            // large enough for `record_len` bytes.
+            unsafe {
+                core::ptr::write_unaligned(
+                    buffer.as_mut_ptr().add(written) as *mut Dirent64Header,
+                    header,
+                );
+                core::ptr::write_bytes(
+                    buffer.as_mut_ptr().add(written + 19),
+                    0,
+                    record_len - 19,
+                );
+                core::ptr::copy_nonoverlapping(
+                    name_bytes.as_ptr(),
+                    buffer.as_mut_ptr().add(written + 19),
+                    name_bytes.len(),
+                );
+            }
+            written += record_len;
+            index = position + 1;
+        }
+        TABLES.lock().descs[id].dir_index = index;
+        Ok(written)
+    }
+
+    // ------------------------------------------------------------------
+    // Poll and wait
+    // ------------------------------------------------------------------
+
+    pub fn poll_revents(&mut self, fd: u64, events: i16) -> i16 {
+        const POLLIN: i16 = 0x0001;
+        const POLLOUT: i16 = 0x0004;
+        const POLLERR: i16 = 0x0008;
+        const POLLHUP: i16 = 0x0010;
+
+        let Ok(id) = self.fd_desc(fd) else {
+            return POLLERR;
+        };
+        let (kind, offset) = {
+            let tables = TABLES.lock();
+            (tables.descs[id].kind.clone(), tables.descs[id].offset)
+        };
+        let mut revents = 0i16;
+        match kind {
+            DescKind::Stdin => {
+                if events & POLLIN != 0 && crate::console::input_ready() {
+                    revents |= POLLIN;
+                }
+            }
+            DescKind::Stdout | DescKind::Stderr => {
+                if events & POLLOUT != 0 {
+                    revents |= POLLOUT;
+                }
+            }
+            DescKind::File { path, is_dir } => {
+                if events & POLLOUT != 0 {
+                    revents |= POLLOUT;
+                }
+                if events & POLLIN != 0 {
+                    let ready = if is_dir {
+                        true
+                    } else {
+                        root::lookup(path.as_str())
+                            .map(|meta| (offset as u64) < meta.size)
+                            .unwrap_or(false)
+                    };
+                    if ready {
+                        revents |= POLLIN;
+                    }
+                }
+            }
+            DescKind::PipeRead(pipe) => {
+                let tables = TABLES.lock();
+                let has_data = !tables.pipes[pipe].buffer.is_empty();
+                let has_writers = tables.pipe_has_writers(pipe);
+                if events & POLLIN != 0 && (has_data || !has_writers) {
+                    revents |= POLLIN;
+                }
+                if !has_writers {
+                    revents |= POLLHUP;
+                }
+            }
+            DescKind::PipeWrite(pipe) => {
+                let tables = TABLES.lock();
+                if !tables.pipe_has_readers(pipe) {
+                    revents |= POLLERR;
+                } else if events & POLLOUT != 0
+                    && tables.pipes[pipe].buffer.len() < PIPE_CAPACITY
+                {
+                    revents |= POLLOUT;
+                }
+            }
+        }
+        revents
+    }
+
+    pub fn take_wait(&mut self) -> Option<(u64, i32)> {
+        self.pending_wait.take()
+    }
+
+    // ------------------------------------------------------------------
+    // brk / mmap
+    // ------------------------------------------------------------------
+
+    pub fn brk(&mut self, requested: u64) -> u64 {
+        if requested == 0 {
+            return self.heap_end;
+        }
+        if requested < self.heap_start || requested > USER_MMAP_BASE {
+            return self.heap_end;
+        }
+        let target = (requested + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        if target > self.heap_end {
+            for page in (self.heap_end..target).step_by(PAGE_SIZE as usize) {
+                if self.ensure_page(page, true).is_err() {
+                    return self.heap_end;
+                }
+            }
+        } else if target < self.heap_end {
+            self.release_range(target, self.heap_end);
+        }
+        self.heap_end = target;
+        target
+    }
+
+    pub fn mmap(
+        &mut self,
+        address: u64,
+        length: u64,
+        _prot: u64,
+        flags: u64,
+        fd: u64,
+        _offset: u64,
+    ) -> Result<u64, i64> {
+        if length == 0 {
+            return Err(EINVAL);
+        }
+        if flags & MAP_ANONYMOUS == 0 || fd != u64::MAX {
+            return Err(ENODEV);
+        }
+        let size = (length + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        let base = if flags & MAP_FIXED != 0 {
+            if address % PAGE_SIZE != 0 {
+                return Err(EINVAL);
+            }
+            address
+        } else {
+            self.mmap_next
+        };
+        let end = base.checked_add(size).ok_or(ENOMEM)?;
+        if base < USER_MMAP_BASE || end > USER_MMAP_LIMIT {
+            return Err(ENOMEM);
+        }
+        for page in (base..end).step_by(PAGE_SIZE as usize) {
+            if paging::translate_user(page).is_some() {
+                return Err(ENOMEM);
+            }
+        }
+        for page in (base..end).step_by(PAGE_SIZE as usize) {
+            self.ensure_page(page, true).map_err(|_| ENOMEM)?;
+        }
+        self.mmap_next = end;
+        Ok(base)
+    }
+
+    pub fn munmap(&mut self, address: u64, length: u64) -> Result<(), i64> {
+        if address % PAGE_SIZE != 0 {
+            return Err(EINVAL);
+        }
+        let size = (length + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        let end = address.checked_add(size).ok_or(EINVAL)?;
+        self.release_range(address, end);
+        Ok(())
+    }
+
+    fn release_range(&mut self, start: u64, end: u64) {
+        let mut index = 0;
+        while index < self.pages.len() {
+            let rec = self.pages[index];
+            if rec.virt >= start && rec.virt < end {
+                self.pages.remove(index);
+                if rec.mapped {
+                    let _ = paging::unmap_page(rec.virt);
+                }
+                if let Some(frame) = PhysFrame::from_address(rec.phys) {
+                    let _ = memory::deallocate_frame(frame);
+                }
+            } else {
+                index += 1;
+            }
+        }
+    }
+}
+
+fn fill_stat(stat: &mut Stat, path: &str) -> Result<(), i64> {
+    let meta = root::lookup(path).ok_or(ENOENT)?;
+    *stat = Stat::empty();
+    stat.st_nlink = meta.nlink.max(1) as u64;
+    stat.st_mode = u32::from(meta.mode & 0o177777);
+    stat.st_size = meta.size as i64;
+    stat.st_blocks = meta.blocks as i64;
+    stat.st_blksize = 4096;
+    Ok(())
+}
+
+/// Translate an internal UFS error into the Linux errno ABI.
+fn map_ufs_error(error: crate::fs::ufs2::UfsError) -> i64 {
+    use crate::fs::ufs2::UfsError;
+    match error {
+        UfsError::NotFound => ENOENT,
+        UfsError::NotDirectory => ENOTDIR,
+        UfsError::IsDirectory => EISDIR,
+        UfsError::Exists => EEXIST,
+        UfsError::NoSpace => ENOSPC,
+        UfsError::ReadOnly => EROFS,
+        UfsError::NameTooLong => ENAMETOOLONG,
+        UfsError::Invalid => EINVAL,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn context_with(cwd: &str, root: &str) -> UserContext {
+        let mut context = UserContext {
+            pages: Vec::new(),
+            fds: Vec::new(),
+            cwd: String::from(cwd),
+            root: String::from(root),
+            heap_start: USER_HEAP_BASE,
+            heap_end: USER_HEAP_BASE,
+            mmap_next: USER_MMAP_BASE,
+            fs_base: 0,
+            pid: 1,
+            ppid: 0,
+            pending_wait: None,
+        };
+        let _ = &mut context;
+        context
+    }
+
+    #[test]
+    fn resolve_absolute_and_relative_paths() {
+        let root = context_with("/", "");
+        assert_eq!(root.resolve("/bin/hello"), "bin/hello");
+        assert_eq!(root.resolve("etc/motd"), "etc/motd");
+        assert_eq!(root.resolve("/"), "");
+
+        let bin = context_with("/bin", "");
+        assert_eq!(bin.resolve("hello"), "bin/hello");
+        assert_eq!(bin.resolve("../etc/motd"), "etc/motd");
+        assert_eq!(bin.resolve("../../etc/motd"), "etc/motd");
+    }
+
+    #[test]
+    fn resolve_confined_by_jail_root() {
+        let jailed = context_with("/", "jail");
+        assert_eq!(jailed.resolve("/bin/hello"), "jail/bin/hello");
+        assert_eq!(jailed.resolve("../bin/hello"), "jail/bin/hello");
+
+        let inner = context_with("/bin", "jail");
+        assert_eq!(inner.resolve("hello"), "jail/bin/hello");
+        assert_eq!(inner.resolve(".."), "jail");
+    }
+
+    #[test]
+    fn stack_top_is_page_aligned_and_below_user_top() {
+        assert_eq!(USER_STACK_TOP % PAGE_SIZE, 0);
+        assert!(USER_STACK_TOP < USER_TOP);
+        assert!(USER_MMAP_LIMIT < USER_STACK_TOP);
+    }
+}

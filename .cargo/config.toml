@@ -1,0 +1,11 @@
+# Kernel-specific link flags live in scripts/build.sh, not here.
+# This keeps `cargo test` on the host free of freestanding link arguments.
+#
+# We reuse the host x86_64-unknown-linux-gnu object format on purpose:
+# core/compiler_builtins are precompiled for it, and the project creates a
+# completely freestanding ELF with its own entry point and linker script.
+# No Linux ABI or libc symbol is used by the kernel.
+
+[alias]
+zk-build = "build --release"
+zk-test = "test"

@@ -1,0 +1,69 @@
+#!/bin/sh
+# kpkg-deps -- print packages in dependency (topological) install order.
+#
+# Usage: kpkg-deps <pkg> [...]
+#
+# For each requested package, its `depends=` closure from the recipes in
+# $KPKG_REPO (default: /kports) is printed one per line, dependencies first,
+# the package itself last.  Packages are printed once, in first-resolved
+# order.  Unknown packages and dependency cycles are fatal.
+#
+# `kpkg install` validates that dependencies are already installed; this
+# helper answers "in what order?" so scripts can feed it line by line.
+
+prog_name=$0
+if [ $# -lt 1 ]; then
+    echo "usage: kpkg-deps <pkg> [...]" >&2
+    exit 2
+fi
+
+KPKG_REPO=${KPKG_REPO:-/kports}
+
+# The resolved order is kept in a temp file (POSIX sh has no arrays).
+order_file=$(mktemp "${TMPDIR:-/tmp}/kpkg-deps.XXXXXX") || exit 1
+trap 'rm -f "$order_file"' EXIT INT TERM
+
+# visit <pkg> <ancestors...>: emit <pkg>'s dependencies (recursively) then
+# <pkg> itself.  Only $1 and the already-expanded `for` list are trusted
+# after a recursive call returns: POSIX sh shares all other variables
+# between invocations, so no other named variable may be relied on there.
+visit() {
+    case $1 in
+        */*)
+            echo "kpkg-deps: invalid package name: $1" >&2
+            return 1
+            ;;
+    esac
+    recipe=$KPKG_REPO/$1/recipe.sh
+    if [ ! -f "$recipe" ]; then
+        echo "kpkg-deps: package not found: $1" >&2
+        return 1
+    fi
+    first=1
+    for seen in "$@"; do
+        if [ "$first" = 1 ]; then
+            first=0
+            continue
+        fi
+        if [ "$seen" = "$1" ]; then
+            echo "kpkg-deps: dependency cycle involving: $1" >&2
+            return 1
+        fi
+    done
+    if grep -qx "$1" "$order_file" 2>/dev/null; then
+        return 0
+    fi
+    depends=
+    # shellcheck disable=SC1090
+    . "$recipe"
+    for dep in $depends; do
+        visit "$dep" "$1" "$@" || return 1
+    done
+    echo "$1" >> "$order_file"
+}
+
+for pkg in "$@"; do
+    visit "$pkg" || exit 1
+done
+
+cat "$order_file"

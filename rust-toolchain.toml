@@ -1,0 +1,6 @@
+[toolchain]
+# The kernel is a freestanding Rust binary. A stable toolchain >= 1.85 is
+# sufficient; no nightly features are used. If rustup is present this file
+# pins a well-known stable release, otherwise the system toolchain is used.
+channel = "1.99.0"
+profile = "minimal"

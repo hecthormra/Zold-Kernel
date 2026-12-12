@@ -1,0 +1,78 @@
+/* Zold-Kernel linker script.
+ *
+ * The first MiB of RAM is left alone (BIOS, VGA, GRUB data).  The boot
+ * trampoline lives at physical 1 MiB so that GRUB can enter 32-bit code at a
+ * low address.  The real kernel is linked in the higher half and loaded at
+ * physical 0x110000 (right above the boot section, so the kernel image ends below 0x400000 where the
+ * EFI loader itself is loaded).
+ */
+
+OUTPUT_FORMAT(elf64-x86-64)
+OUTPUT_ARCH(i386:x86-64)
+ENTRY(_start32)
+
+KERNEL_VMA = 0xFFFF800000000000;
+KERNEL_LMA = 0x110000;
+
+SECTIONS
+{
+    . = 1M;
+    .boot : ALIGN(4K)
+    {
+        KEEP(*(.multiboot))
+        *(.boot.text)
+        *(.boot.rodata)
+        *(.boot.data)
+        *(.boot.bss)
+    }
+    __boot_start = ADDR(.boot);
+    __boot_end = .;
+
+    . = KERNEL_VMA + KERNEL_LMA;
+    __kernel_start = .;
+
+    .text : AT(ADDR(.text) - KERNEL_VMA)
+    {
+        *(.text .text.*)
+        *(.ltext .ltext.*)
+    }
+
+    .rodata : AT(ADDR(.rodata) - KERNEL_VMA)
+    {
+        *(.rodata .rodata.*)
+        *(.lrodata .lrodata.*)
+    }
+
+    .data : AT(ADDR(.data) - KERNEL_VMA)
+    {
+        *(.data .data.*)
+        *(.ldata .ldata.*)
+    }
+
+    .bss : AT(ADDR(.bss) - KERNEL_VMA)
+    {
+        __bss_start = .;
+        *(.bss .bss.*)
+        *(.lbss .lbss.*)
+        *(COMMON)
+        __bss_end = .;
+    }
+
+    __kernel_end = .;
+    __kernel_start_phys = __kernel_start - KERNEL_VMA;
+    __kernel_end_phys = __kernel_end - KERNEL_VMA;
+
+    /* The UEFI loader image lives at physical 0x400000 (its PE preferred
+     * base; it has no base relocations).  If the kernel image ever grows
+     * into it, EFI segment allocation fails at boot — catch that here. */
+    ASSERT(__kernel_end_phys <= 0x400000, "kernel invade o loader EFI")
+
+    /DISCARD/ :
+    {
+        *(.eh_frame)
+        *(.eh_frame_hdr)
+        *(.note)
+        *(.note.*)
+        *(.comment)
+    }
+}

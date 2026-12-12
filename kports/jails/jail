@@ -1,0 +1,10 @@
+#!/bin/ksh
+# jail <root> <command> [args...] -- enter a confined root, then exec.
+if [ $# -lt 2 ]; then
+    echo "usage: jail <root> <command> [args...]" >&2
+    exit 2
+fi
+root=$1
+shift
+jail "$root" || exit 1
+exec "$@"

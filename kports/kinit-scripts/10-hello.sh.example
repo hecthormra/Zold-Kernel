@@ -1,0 +1,3 @@
+#!/bin/ksh
+# Example service script.  Copy to /etc/kinit.d/10-hello.sh to enable.
+echo "hello from a kinit service script"

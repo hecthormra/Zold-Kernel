@@ -1,0 +1,126 @@
+#!/bin/sh
+# Interactive serial shell smoke test.  Boots the real ISO, waits for the
+# interactive prompt in the serial log (event-driven, so host load and boot
+# duration do not matter), types commands over COM1 and checks the results.
+set -eu
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+ISO="$ROOT/build/zold.iso"
+LOG="$ROOT/build/shell.log"
+TMP="$ROOT/build/shell-smoke"
+FIFO="$TMP/stdin.fifo"
+
+[ -f "$ISO" ] || "$ROOT/scripts/iso-hybrid.sh"
+
+rm -rf "$TMP"
+mkdir -p "$TMP"
+rm -f "$LOG"
+mkfifo "$FIFO"
+
+QEMU_PID=""
+cleanup() {
+    if [ -n "$QEMU_PID" ]; then
+        kill "$QEMU_PID" 2>/dev/null || true
+        wait "$QEMU_PID" 2>/dev/null || true
+    fi
+    rm -rf "$TMP"
+}
+trap cleanup EXIT INT TERM
+
+qemu-system-x86_64 \
+    -cdrom "$ISO" \
+    -m "${ZOLD_MEM:-256M}" \
+    -serial stdio \
+    -monitor none \
+    -display none \
+    -no-reboot \
+    -no-shutdown < "$FIFO" >"$LOG" 2>&1 &
+QEMU_PID=$!
+
+# Open the FIFO for writing (blocks until QEMU holds the read end open).
+exec 3> "$FIFO"
+
+# Wait until the interactive shell is actually accepting commands; bytes
+# typed earlier can be consumed by whatever reads stdin during boot.
+READY_TIMEOUT="${ZOLD_READY_TIMEOUT:-90}"
+elapsed=0
+until grep -q "Interactive shell ready" "$LOG" 2>/dev/null; do
+    if [ "$elapsed" -ge "$READY_TIMEOUT" ]; then
+        echo "shell-smoke: FAIL (shell never became ready)" >&2
+        sed -n '/stage 1 alive/,$p' "$LOG" >&2 || true
+        exit 1
+    fi
+    if ! kill -0 "$QEMU_PID" 2>/dev/null; then
+        echo "shell-smoke: FAIL (QEMU exited before the shell became ready)" >&2
+        cat "$LOG" >&2 || true
+        exit 1
+    fi
+    sleep 1
+    elapsed=$((elapsed + 1))
+done
+
+send() {
+    # $1 = command text, $2 = settle seconds for the guest to run it
+    printf '%s\r' "$1" >&3
+    sleep "${2:-2}"
+}
+
+send 'test' 3
+send 'echo zold-shell-marker' 2
+send 'uptime' 2
+send 'ls /bin' 2
+send 'cat /etc/motd' 2
+send 'run /bin/hello' 3
+send 'ksh' 3
+send 'echo from-ksh' 2
+send 'echo pipe-works | cat' 3
+send 'mkdir -p /tmp/smoke' 2
+send 'echo persisted-root > /tmp/smoke/out.txt' 2
+send 'cat /tmp/smoke/out.txt' 2
+send 'grep -c persisted-root /tmp/smoke/out.txt' 2
+send 'sed s/persisted/changed/ /tmp/smoke/out.txt' 2
+send 'tar -cf /tmp/smoke/a.tar /tmp/smoke/out.txt' 2
+send 'tar -tf /tmp/smoke/a.tar' 2
+send 'wc -l /etc/motd' 2
+send 'uname -r' 2
+send 'if test -f /tmp/smoke/out.txt; then echo test-ok; fi' 2
+send 'rm /tmp/smoke/out.txt' 2
+send 'rm /tmp/smoke/a.tar' 2
+send 'rm /tmp/smoke' 2
+send 'kpkg list' 10
+send 'exit' 2
+send 'halt' 2
+
+# Give halt a moment to print, then stop QEMU (it uses -no-shutdown).
+sleep 2
+kill "$QEMU_PID" 2>/dev/null || true
+wait "$QEMU_PID" 2>/dev/null || true
+QEMU_PID=""
+exec 3>&-
+trap - EXIT INT TERM
+rm -rf "$TMP"
+
+if grep -q "zold-shell-marker" "$LOG" \
+    && grep -q "all 5 self-tests passed" "$LOG" \
+    && grep -q "stage 4 alive" "$LOG" \
+    && grep -q "\[user\] hello from ring 3" "$LOG" \
+    && grep -q "\[user\] all compatibility checks passed" "$LOG" \
+    && grep -q "\[shell\] /bin/hello exited with status 0" "$LOG" \
+    && grep -q "from-ksh" "$LOG" \
+    && grep -q "pipe-works" "$LOG" \
+    && grep -q "persisted-root" "$LOG" \
+    && grep -q "\[ufs\] self-test passed" "$LOG" \
+    && grep -q "changed-root" "$LOG" \
+    && grep -q "^tmp/smoke/out.txt" "$LOG" \
+    && grep -q "1 /etc/motd" "$LOG" \
+    && grep -q "test-ok" "$LOG" \
+    && grep -q "^0\.2\.0" "$LOG" \
+    && grep -q "rust-minimal" "$LOG" \
+    && grep -q "\[shell\] /bin/ksh exited with status 0" "$LOG" \
+    && grep -q "\[shell\] halting" "$LOG"; then
+    echo "shell-smoke: PASS"
+else
+    echo "shell-smoke: FAIL" >&2
+    sed -n '/Interactive shell/,$p' "$LOG" >&2 || true
+    exit 1
+fi
