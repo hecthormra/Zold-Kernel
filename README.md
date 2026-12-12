@@ -176,3 +176,16 @@ kports/                  # out-of-tree package recipes: kpkg, kinit-rc, kcc,
 
 See [ARCHITECTURE.md](ARCHITECTURE.md), [BOOTSTRAP.md](BOOTSTRAP.md),
 [ROADMAP.md](ROADMAP.md) and [CHANGELOG.md](CHANGELOG.md).
+
+## License
+
+Licensed under either of
+
+* [MIT License](LICENSE-MIT) (`MIT`)
+* [Apache License, Version 2.0](LICENSE-APACHE) (`Apache-2.0`)
+
+at your option — the usual Rust dual-license arrangement. This matches the
+`license` field in `Cargo.toml` / `user/Cargo.toml`. Zold-Kernel is an
+original, clean-room implementation: the Linux compatibility layer in
+`src/compat/linux/` reimplements the public x86_64 syscall ABI from
+documentation; no Linux kernel (GPL) source is copied.
