@@ -19,6 +19,7 @@ use crate::arch::x86_64::paging::{
 };
 use crate::arch::x86_64::{enter_user_mode, enter_user_regs, exit_user_mode, UserRegs};
 use crate::boot::phys_to_virt;
+use crate::drivers::pit;
 use crate::fs::{initramfs, root};
 use crate::interrupts::InterruptFrame;
 use crate::memory;
@@ -27,6 +28,7 @@ use crate::sync::SpinLock;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub const USER_STACK_TOP: u64 = 0x0000_0000_7FFF_0000;
@@ -75,6 +77,8 @@ enum DescKind {
     Stdout,
     Stderr,
     File { path: String, is_dir: bool },
+    /// Synthesized read-only `/proc` content, snapshotted at open time.
+    ProcFile(Vec<u8>),
     PipeRead(usize),
     PipeWrite(usize),
 }
@@ -156,6 +160,183 @@ static PENDING: SpinLock<Option<Pending>> = SpinLock::new(None);
 static NEXT_PID: AtomicU64 = AtomicU64::new(1);
 static FORK_DEPTH: AtomicU32 = AtomicU32::new(0);
 
+// ---------------------------------------------------------------------------
+// /proc subset: live process registry + synthesized entries
+// ---------------------------------------------------------------------------
+//
+// The Zold kernel is cooperative: at most one user context runs at a time
+// and forked parents are suspended until their child exits.  The registry
+// mirrors that reality — it holds every context that has been loaded and
+// not yet exited, with the argv it was exec'd with.  `/proc/<pid>/status`
+// reports the running context as R and every suspended parent as S.
+
+#[derive(Clone)]
+struct ProcInfo {
+    pid: u64,
+    ppid: u64,
+    cmdline: Vec<String>,
+}
+
+static PROCS: SpinLock<Vec<ProcInfo>> = SpinLock::new(Vec::new());
+
+fn proc_register(pid: u64, ppid: u64, cmdline: Vec<String>) {
+    let mut procs = PROCS.lock();
+    if let Some(entry) = procs.iter_mut().find(|entry| entry.pid == pid) {
+        entry.ppid = ppid;
+        entry.cmdline = cmdline;
+    } else {
+        procs.push(ProcInfo { pid, ppid, cmdline });
+    }
+}
+
+fn proc_update(pid: u64, cmdline: Vec<String>) {
+    if let Some(entry) = PROCS.lock().iter_mut().find(|entry| entry.pid == pid) {
+        entry.cmdline = cmdline;
+    }
+}
+
+fn proc_remove(pid: u64) {
+    PROCS.lock().retain(|entry| entry.pid != pid);
+}
+
+fn proc_find(pid: u64) -> Option<ProcInfo> {
+    PROCS.lock().iter().find(|entry| entry.pid == pid).cloned()
+}
+
+fn proc_snapshot() -> Vec<ProcInfo> {
+    PROCS.lock().clone()
+}
+
+fn proc_name(cmdline: &[String]) -> String {
+    let first = cmdline.first().map(|arg| arg.as_str()).unwrap_or("(unknown)");
+    match first.rfind('/') {
+        Some(index) => String::from(&first[index + 1..]),
+        None => String::from(first),
+    }
+}
+
+fn proc_status_content(info: &ProcInfo, running_pid: u64) -> Vec<u8> {
+    let (state, word) = if info.pid == running_pid {
+        ("R", "running")
+    } else {
+        ("S", "sleeping")
+    };
+    let mut text = String::new();
+    let _ = write!(
+        text,
+        "Name:\t{}\nState:\t{} ({})\nPid:\t{}\nPPid:\t{}\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n",
+        proc_name(&info.cmdline),
+        state,
+        word,
+        info.pid,
+        info.ppid
+    );
+    text.into_bytes()
+}
+
+fn proc_cmdline_content(info: &ProcInfo) -> Vec<u8> {
+    let mut content = Vec::new();
+    for arg in &info.cmdline {
+        content.extend_from_slice(arg.as_bytes());
+        content.push(0);
+    }
+    content
+}
+
+fn proc_root_entries(snapshot: &[ProcInfo]) -> Vec<(String, bool)> {
+    let mut entries = Vec::with_capacity(snapshot.len() + 3);
+    for info in snapshot {
+        let mut pid = String::new();
+        let _ = write!(pid, "{}", info.pid);
+        entries.push((pid, true));
+    }
+    entries.push((String::from("self"), true));
+    entries.push((String::from("uptime"), false));
+    entries.push((String::from("meminfo"), false));
+    entries
+}
+
+fn proc_uptime_content() -> Vec<u8> {
+    let ms = pit::uptime_ms();
+    let seconds = ms / 1000;
+    let centis = (ms % 1000) / 10;
+    let mut text = String::new();
+    let _ = write!(text, "{seconds}.{centis:02} {seconds}.{centis:02}\n");
+    text.into_bytes()
+}
+
+fn proc_meminfo_content() -> Vec<u8> {
+    match memory::stats() {
+        Some(stats) => {
+            // Frame size is 4 KiB, so frames are already KiB units.
+            let mut text = String::new();
+            let _ = write!(
+                text,
+                "MemTotal:       {} kB\nMemFree:        {} kB\n",
+                stats.total_frames * 4,
+                stats.free_frames * 4
+            );
+            text.into_bytes()
+        }
+        None => Vec::new(),
+    }
+}
+
+fn parse_proc_pid(text: &str) -> Option<u64> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut pid = 0u64;
+    for &byte in text.as_bytes() {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        pid = pid.checked_mul(10)?.checked_add((byte - b'0') as u64)?;
+    }
+    Some(pid)
+}
+
+enum ProcNode {
+    Dir,
+    PidDir(u64),
+    File(Vec<u8>),
+}
+
+/// Resolve an initramfs-relative path (`proc`, `proc/self/status`,
+/// `proc/2/cmdline`, ...) against the synthetic `/proc` tree.  Ordinary
+/// files that merely start with the letters `proc` do not match.
+fn proc_resolve(resolved: &str, self_pid: u64) -> Option<ProcNode> {
+    let rest = resolved.strip_prefix("proc")?;
+    if rest.is_empty() {
+        return Some(ProcNode::Dir);
+    }
+    let rest = rest.strip_prefix('/')?;
+    match rest {
+        "uptime" => Some(ProcNode::File(proc_uptime_content())),
+        "meminfo" => Some(ProcNode::File(proc_meminfo_content())),
+        "self" => proc_find(self_pid).map(|_| ProcNode::PidDir(self_pid)),
+        "self/status" => proc_find(self_pid)
+            .map(|info| ProcNode::File(proc_status_content(&info, self_pid))),
+        "self/cmdline" => {
+            proc_find(self_pid).map(|info| ProcNode::File(proc_cmdline_content(&info)))
+        }
+        _ => {
+            let (head, tail) = match rest.split_once('/') {
+                Some(pair) => pair,
+                None => (rest, ""),
+            };
+            let pid = parse_proc_pid(head)?;
+            let info = proc_find(pid)?;
+            match tail {
+                "" => Some(ProcNode::PidDir(pid)),
+                "status" => Some(ProcNode::File(proc_status_content(&info, self_pid))),
+                "cmdline" => Some(ProcNode::File(proc_cmdline_content(&info))),
+                _ => None,
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct PageRec {
     virt: u64,
@@ -219,6 +400,7 @@ fn alloc_pid() -> u64 {
 }
 
 fn reset_tables() {
+    PROCS.lock().clear();
     *TABLES.lock() = Tables::new();
     NEXT_PID.store(1, Ordering::SeqCst);
     FORK_DEPTH.store(0, Ordering::SeqCst);
@@ -252,6 +434,7 @@ pub fn run_with_env(path: &str, args: &[&str], envp: &[&str]) -> Result<i32, Pro
 
     let mut ctx = UserContext::new(alloc_pid(), 0);
     let (entry, stack) = ctx.load_image(path, &argv, &env_owned)?;
+    proc_register(ctx.pid, 0, argv.clone());
     *CURRENT.lock() = Some(ctx);
 
     let mut suspended: Vec<Suspended> = Vec::new();
@@ -285,6 +468,7 @@ pub fn run_with_env(path: &str, args: &[&str], envp: &[&str]) -> Result<i32, Pro
                     context.fs_base = 0;
                     context.pending_wait = None;
                     let (entry, stack) = context.load_image(&path, &argv, &envp)?;
+                    proc_update(context.pid, argv.clone());
                     *CURRENT.lock() = Some(context);
                     enter = Enter::Fresh(entry, stack);
                     continue;
@@ -301,7 +485,12 @@ pub fn run_with_env(path: &str, args: &[&str], envp: &[&str]) -> Result<i32, Pro
                         .ok_or(ProcessError::Internal)?;
                     parent.unmap_all_pages();
                     FORK_DEPTH.fetch_add(1, Ordering::SeqCst);
+                    let parent_pid = parent.pid;
+                    let parent_cmdline = proc_find(parent_pid)
+                        .map(|info| info.cmdline)
+                        .unwrap_or_default();
                     let child = parent.fork_child(child_pages, child_pid)?;
+                    proc_register(child_pid, parent_pid, parent_cmdline);
                     suspended.push(Suspended {
                         ctx: parent,
                         regs: parent_regs,
@@ -315,6 +504,7 @@ pub fn run_with_env(path: &str, args: &[&str], envp: &[&str]) -> Result<i32, Pro
         }
 
         let mut context = CURRENT.lock().take().ok_or(ProcessError::Internal)?;
+        proc_remove(context.pid);
         if let Some(mut parent) = suspended.pop() {
             // Child finished: free its pages, restore the parent, and let its
             // next wait4 collect the status.
@@ -904,8 +1094,44 @@ impl UserContext {
     // File descriptors
     // ------------------------------------------------------------------
 
+    /// Open a synthesized `/proc` node (see `proc_resolve`).
+    fn open_proc(&mut self, path: String, node: ProcNode, flags: u64) -> Result<u64, i64> {
+        let writable = flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC) != 0;
+        let kind = match node {
+            ProcNode::File(content) => {
+                if writable {
+                    return Err(EACCES);
+                }
+                if flags & O_DIRECTORY != 0 {
+                    return Err(ENOTDIR);
+                }
+                DescKind::ProcFile(content)
+            }
+            ProcNode::Dir | ProcNode::PidDir(_) => {
+                if writable {
+                    return Err(EISDIR);
+                }
+                DescKind::File { path, is_dir: true }
+            }
+        };
+        let id = {
+            let mut tables = TABLES.lock();
+            tables.descs.push(Desc {
+                kind,
+                refs: 1,
+                offset: 0,
+                dir_index: 0,
+            });
+            tables.descs.len() - 1
+        };
+        Ok(self.alloc_fd(id)?)
+    }
+
     pub fn open(&mut self, path: &str, flags: u64) -> Result<u64, i64> {
         let resolved = self.resolve(path);
+        if let Some(node) = proc_resolve(resolved.as_str(), self.pid) {
+            return self.open_proc(resolved, node, flags);
+        }
         let writable = flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC) != 0;
 
         let mut meta = root::lookup(resolved.as_str());
@@ -983,6 +1209,7 @@ impl UserContext {
             DescKind::Stderr => FdKind::Stderr,
             DescKind::File { is_dir: true, .. } => FdKind::Dir,
             DescKind::File { .. } => FdKind::File,
+            DescKind::ProcFile(_) => FdKind::File,
             DescKind::PipeRead(_) => FdKind::PipeRead,
             DescKind::PipeWrite(_) => FdKind::PipeWrite,
         })
@@ -1087,6 +1314,13 @@ impl UserContext {
                 tables.descs[id].offset += count;
                 Ok(count)
             }
+            DescKind::ProcFile(data) => {
+                let start = offset.min(data.len());
+                let count = buffer.len().min(data.len() - start);
+                buffer[..count].copy_from_slice(&data[start..start + count]);
+                TABLES.lock().descs[id].offset += count;
+                Ok(count)
+            }
             DescKind::PipeRead(pipe) => loop {
                 {
                     let mut tables = TABLES.lock();
@@ -1154,11 +1388,16 @@ impl UserContext {
 
     pub fn lseek(&mut self, fd: u64, offset: i64, whence: u64) -> Result<u64, i64> {
         let id = self.fd_desc(fd)?;
-        let (is_dir, path, current_offset) = {
+        let (is_dir, current_offset, end_base) = {
             let tables = TABLES.lock();
             let desc = &tables.descs[id];
             match &desc.kind {
-                DescKind::File { path, is_dir } => (*is_dir, path.clone(), desc.offset),
+                DescKind::File { path, is_dir } => (
+                    *is_dir,
+                    desc.offset,
+                    root::lookup(path.as_str()).map(|meta| meta.size as i64).unwrap_or(0),
+                ),
+                DescKind::ProcFile(data) => (false, desc.offset, data.len() as i64),
                 _ => return Err(ESPIPE),
             }
         };
@@ -1172,9 +1411,7 @@ impl UserContext {
         let base = match whence {
             SEEK_SET => 0i64,
             SEEK_CUR => current_offset as i64,
-            SEEK_END => root::lookup(path.as_str())
-                .map(|meta| meta.size as i64)
-                .unwrap_or(0),
+            SEEK_END => end_base,
             _ => return Err(EINVAL),
         };
         let next = base.checked_add(offset).ok_or(EINVAL)?;
@@ -1192,6 +1429,14 @@ impl UserContext {
             tables.descs[id].kind.clone()
         };
         match kind {
+            DescKind::ProcFile(data) => {
+                *stat = Stat::empty();
+                stat.st_mode = S_IFREG | 0o444;
+                stat.st_size = data.len() as i64;
+                stat.st_nlink = 1;
+                stat.st_blksize = 4096;
+                Ok(())
+            }
             DescKind::File { path, .. } => fill_stat(stat, path.as_str()),
             DescKind::PipeRead(_) | DescKind::PipeWrite(_) => {
                 *stat = Stat::empty();
@@ -1210,15 +1455,84 @@ impl UserContext {
 
     pub fn stat_path(&mut self, path: &str, stat: &mut Stat) -> Result<(), i64> {
         let resolved = self.resolve(path);
+        if let Some(node) = proc_resolve(resolved.as_str(), self.pid) {
+            *stat = Stat::empty();
+            stat.st_blksize = 4096;
+            match node {
+                ProcNode::Dir | ProcNode::PidDir(_) => {
+                    stat.st_mode = S_IFDIR | 0o755;
+                    stat.st_size = 0;
+                    stat.st_nlink = 2;
+                }
+                ProcNode::File(content) => {
+                    stat.st_mode = S_IFREG | 0o444;
+                    stat.st_size = content.len() as i64;
+                    stat.st_nlink = 1;
+                }
+            }
+            return Ok(());
+        }
         fill_stat(stat, resolved.as_str())
     }
 
     pub fn access_path(&mut self, path: &str) -> Result<(), i64> {
         let resolved = self.resolve(path);
-        if root::lookup(resolved.as_str()).is_some() {
+        if root::lookup(resolved.as_str()).is_some()
+            || proc_resolve(resolved.as_str(), self.pid).is_some()
+        {
             Ok(())
         } else {
             Err(ENOENT)
+        }
+    }
+
+    /// `chmod(2)` on a path: permission bits only, through the UFS2 root.
+    pub fn chmod_path(&mut self, path: &str, mode: u32) -> Result<(), i64> {
+        let resolved = self.resolve(path);
+        root::set_mode(resolved.as_str(), (mode & 0o7777) as u16).map_err(map_ufs_error)
+    }
+
+    /// `fchmod(2)` on an open file descriptor.
+    pub fn fchmod(&mut self, fd: u64, mode: u32) -> Result<(), i64> {
+        let id = self.fd_desc(fd)?;
+        let kind = {
+            let tables = TABLES.lock();
+            tables.descs[id].kind.clone()
+        };
+        match kind {
+            DescKind::File { path, .. } => {
+                root::set_mode(path.as_str(), (mode & 0o7777) as u16).map_err(map_ufs_error)
+            }
+            _ => Err(EINVAL),
+        }
+    }
+
+    /// `statfs(2)` on a path, serialized into the x86_64 `struct statfs`
+    /// layout (112 bytes, fields are native longs).
+    pub fn statfs_path(&mut self, path: &str, buffer: &mut [u8; STATFS_SIZE]) -> Result<(), i64> {
+        let resolved = self.resolve(path);
+        if root::lookup(resolved.as_str()).is_none()
+            && proc_resolve(resolved.as_str(), self.pid).is_none()
+        {
+            return Err(ENOENT);
+        }
+        fill_statfs(buffer);
+        Ok(())
+    }
+
+    /// `fstatfs(2)` on an open file descriptor.
+    pub fn statfs_fd(&mut self, fd: u64, buffer: &mut [u8; STATFS_SIZE]) -> Result<(), i64> {
+        let id = self.fd_desc(fd)?;
+        let kind = {
+            let tables = TABLES.lock();
+            tables.descs[id].kind.clone()
+        };
+        match kind {
+            DescKind::File { .. } | DescKind::ProcFile(_) => {
+                fill_statfs(buffer);
+                Ok(())
+            }
+            _ => Err(EINVAL),
         }
     }
 
@@ -1251,7 +1565,17 @@ impl UserContext {
                 _ => return Err(ENOTDIR),
             }
         };
-        let entries = root::list_dir(path.as_str());
+        let entries = if path == "proc" {
+            proc_root_entries(&proc_snapshot())
+        } else if path.starts_with("proc/") {
+            // A per-process directory (numeric pid or `self`).
+            alloc::vec![
+                (String::from("status"), false),
+                (String::from("cmdline"), false),
+            ]
+        } else {
+            root::list_dir(path.as_str())
+        };
         let mut written = 0usize;
         let mut index = start;
         for (position, (name, is_dir)) in entries.iter().enumerate().skip(start) {
@@ -1335,6 +1659,11 @@ impl UserContext {
                     if ready {
                         revents |= POLLIN;
                     }
+                }
+            }
+            DescKind::ProcFile(data) => {
+                if events & POLLIN != 0 && offset < data.len() {
+                    revents |= POLLIN;
                 }
             }
             DescKind::PipeRead(pipe) => {
@@ -1460,6 +1789,60 @@ impl UserContext {
     }
 }
 
+/// Fill an x86_64 `struct statfs` buffer from the live filesystem: the
+/// writable UFS2 root once mounted, the read-only embedded initramfs before
+/// that.  Field offsets follow the public UAPI layout:
+///
+/// | offset | field     |
+/// |--------|-----------|
+/// | 0      | f_type    |
+/// | 8      | f_bsize   |
+/// | 16     | f_blocks  |
+/// | 24     | f_bfree   |
+/// | 32     | f_bavail  |
+/// | 40     | f_files   |
+/// | 48     | f_ffree   |
+/// | 56     | f_fsid    |
+/// | 64     | f_namelen |
+/// | 72     | f_frsize  |
+fn fill_statfs(buffer: &mut [u8; STATFS_SIZE]) {
+    buffer.fill(0);
+    let mut put = |offset: usize, value: u64| {
+        buffer[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    };
+    // 'Z' 'O' 'L' 'D' as the fsid volume tag for both roots.
+    const ZOLD_FSID: u64 = 0x444c_4f5a;
+    if let Some(stats) = root::stats() {
+        // UFS2: 8 KiB blocks; stats.free_blocks is counted in those blocks
+        // and stats.bytes is the whole 16 MiB disk.
+        const BLOCK: u64 = 8192;
+        put(0, 0x1954_0119); // UFS2 magic (fs.h UFSMAGIC)
+        put(8, BLOCK);
+        put(16, stats.bytes as u64 / BLOCK);
+        put(24, stats.free_blocks);
+        put(32, stats.free_blocks);
+        put(40, stats.free_inodes + (stats.files + stats.directories) as u64);
+        put(48, stats.free_inodes);
+        put(56, ZOLD_FSID);
+        put(64, 255);
+        put(72, BLOCK);
+    } else {
+        let mut total: u64 = 0;
+        let mut count: u64 = 0;
+        for entry in initramfs::archive_entries() {
+            total += entry.data.len() as u64;
+            count += 1;
+        }
+        put(0, ZOLD_FSID);
+        put(8, 4096);
+        put(16, total.div_ceil(4096));
+        put(40, count);
+        put(56, ZOLD_FSID);
+        put(64, 255);
+        put(72, 4096);
+    }
+}
+
 fn fill_stat(stat: &mut Stat, path: &str) -> Result<(), i64> {
     let meta = root::lookup(path).ok_or(ENOENT)?;
     *stat = Stat::empty();
@@ -1530,6 +1913,55 @@ mod tests {
         let inner = context_with("/bin", "jail");
         assert_eq!(inner.resolve("hello"), "jail/bin/hello");
         assert_eq!(inner.resolve(".."), "jail");
+    }
+
+    #[test]
+    fn proc_status_and_cmdline_content() {
+        let info = ProcInfo {
+            pid: 2,
+            ppid: 1,
+            cmdline: alloc::vec![String::from("/bin/ps"), String::from("-p"), String::from("1")],
+        };
+        let running = proc_status_content(&info, 2);
+        let text = core::str::from_utf8(&running).unwrap();
+        assert!(text.contains("Name:\tps\n"), "{text}");
+        assert!(text.contains("State:\tR (running)"), "{text}");
+        assert!(text.contains("Pid:\t2\n"), "{text}");
+        assert!(text.contains("PPid:\t1\n"), "{text}");
+        // A suspended parent reads as sleeping, not running.
+        let parent = ProcInfo { pid: 1, ppid: 0, cmdline: alloc::vec![String::from("/bin/ksh")] };
+        let parent_content = proc_status_content(&parent, 2);
+        let text = core::str::from_utf8(&parent_content).unwrap();
+        assert!(text.contains("State:\tS (sleeping)"), "{text}");
+        assert_eq!(
+            proc_cmdline_content(&info),
+            Vec::from(&b"/bin/ps\x00-p\x001\x00"[..])
+        );
+    }
+
+    #[test]
+    fn proc_root_entries_and_pid_parsing() {
+        let snapshot = alloc::vec![
+            ProcInfo { pid: 1, ppid: 0, cmdline: alloc::vec![String::from("/bin/ksh")] },
+            ProcInfo { pid: 2, ppid: 1, cmdline: alloc::vec![String::from("/bin/ps")] },
+        ];
+        let entries = proc_root_entries(&snapshot);
+        assert_eq!(entries[0], (String::from("1"), true));
+        assert_eq!(entries[1], (String::from("2"), true));
+        assert_eq!(entries[2], (String::from("self"), true));
+        assert_eq!(entries[3], (String::from("uptime"), false));
+        assert_eq!(entries[4], (String::from("meminfo"), false));
+
+        assert_eq!(parse_proc_pid("42"), Some(42));
+        assert_eq!(parse_proc_pid(""), None);
+        assert_eq!(parse_proc_pid("4x"), None);
+        assert_eq!(parse_proc_pid("99999999999999999999999"), None);
+
+        // Ordinary files whose names merely start with "proc" stay ordinary.
+        assert!(proc_resolve("procfile", 1).is_none());
+        assert!(proc_resolve("proc2/status", 1).is_none());
+        assert!(matches!(proc_resolve("proc", 1), Some(ProcNode::Dir)));
+        assert!(matches!(proc_resolve("proc/uptime", 1), Some(ProcNode::File(_))));
     }
 
     #[test]

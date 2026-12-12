@@ -192,6 +192,11 @@ pub fn truncate(path: &str) -> Result<(), UfsError> {
     with_fs(|fs| fs.truncate(path)).unwrap_or(Err(UfsError::ReadOnly))
 }
 
+/// Replace the permission bits of `path` (the filesystem side of `chmod`).
+pub fn set_mode(path: &str, mode: u16) -> Result<(), UfsError> {
+    with_fs(|fs| fs.set_mode(path, mode)).unwrap_or(Err(UfsError::ReadOnly))
+}
+
 pub fn mkdir_p(path: &str, mode: u16) -> Result<(), UfsError> {
     with_fs(|fs| fs.mkdir_p(path, mode)).unwrap_or(Err(UfsError::ReadOnly))
 }

@@ -151,6 +151,10 @@ pub fn handle(frame: &mut InterruptFrame) {
         SYS_UMASK => Ok(0),
         SYS_CHROOT => sys_jail(a1),
         SYS_IOCTL => sys_ioctl(a1, a2, a3),
+        SYS_CHMOD => sys_chmod(a1, a2),
+        SYS_FCHMOD => sys_fchmod(a1, a2),
+        SYS_STATFS => sys_statfs(a1, a2),
+        SYS_FSTATFS => sys_fstatfs(a1, a2),
         SYS_FORK | SYS_VFORK => match process::try_fork(frame) {
             Ok(()) => unreachable!("try_fork diverges on success"),
             Err(error) => Err(error),
@@ -237,26 +241,56 @@ fn sys_read(fd: u64, buffer: u64, count: u64) -> Result<i64, i64> {
 
     let kind = process::with_context(|context| context.fd_kind(fd))??;
     if kind == process::FdKind::Stdin {
+        let flags = termios_lflag();
+        let echo = flags & TERM_ECHO != 0;
+        if flags & TERM_ICANON == 0 {
+            // Raw mode (see TCSETS): bytes are delivered as they arrive with
+            // no line editing; the first byte blocks, the rest drain whatever
+            // is already queued so a large read cannot block forever.
+            let mut done = 0u64;
+            while done < count {
+                let byte = if done == 0 {
+                    console::read_byte_blocking()
+                } else {
+                    match console::try_read_byte() {
+                        Some(byte) => byte,
+                        None => break,
+                    }
+                };
+                uaccess::copy_to_user(user_add(buffer, done)?, &[byte])?;
+                if echo {
+                    console::write_bytes(&[byte]);
+                }
+                done += 1;
+            }
+            return Ok(done as i64);
+        }
         let mut done = 0u64;
         while done < count {
             let byte = console::read_byte_blocking();
             match byte {
                 b'\r' | b'\n' => {
                     uaccess::copy_to_user(user_add(buffer, done)?, b"\n")?;
-                    console::write_bytes(b"\n");
+                    if echo {
+                        console::write_bytes(b"\n");
+                    }
                     done += 1;
                     break;
                 }
                 0x08 | 0x7F => {
                     if done > 0 {
                         done -= 1;
-                        console::write_bytes(b"\x08 \x08");
+                        if echo {
+                            console::write_bytes(b"\x08 \x08");
+                        }
                     }
                 }
                 0x03 => break, // Ctrl-C has no signal delivery yet.
                 _ => {
                     uaccess::copy_to_user(user_add(buffer, done)?, &[byte])?;
-                    console::write_bytes(&[byte]);
+                    if echo {
+                        console::write_bytes(&[byte]);
+                    }
                     done += 1;
                 }
             }
@@ -649,28 +683,80 @@ fn sys_jail(path: u64) -> Result<i64, i64> {
     process::with_context(|context| context.jail(path.as_str()).map(|_| 0))?
 }
 
+/// Default sane-mode termios for the single system console: canonical
+/// input with echo, ICRNL/IXON/OPOST, CS8+CREAD at a B38400-shaped cflag,
+/// and the usual control characters (cc[] starts at offset 17, after the
+/// unused c_line byte at 16).
+const fn termios_default() -> [u8; 36] {
+    let mut termios = [0u8; 36];
+    termios[1] = 0x05; // c_iflag = ICRNL|IXON (0x0500)
+    termios[4] = 0x01; // c_oflag = OPOST
+    termios[8] = 0xBD; // c_cflag = CS8|CREAD|B38400-ish (0x0030_00BD)
+    termios[10] = 0x30;
+    termios[12] = 0x1B; // c_lflag = ISIG|ICANON|ECHO|ECHOE (0x801B with IEXTEN)
+    termios[13] = 0x80;
+    termios[17] = 3; // VINTR
+    termios[18] = 28; // VQUIT
+    termios[19] = 127; // VERASE
+    termios[20] = 21; // VKILL
+    termios[21] = 4; // VEOF
+    termios[23] = 1; // VMIN
+    termios
+}
+
+/// The one console's live termios settings.  There is exactly one terminal
+/// device in ZoldOS today, so the settings are machine-global rather than
+/// per-fd; `sys_read` honours ICANON/ECHO for stdin (see there).
+static TERMIOS: crate::sync::SpinLock<[u8; 36]> =
+    crate::sync::SpinLock::new(termios_default());
+
+fn termios_snapshot() -> [u8; 36] {
+    *TERMIOS.lock()
+}
+
+fn termios_lflag() -> u32 {
+    let termios = termios_snapshot();
+    u32::from_le_bytes([termios[12], termios[13], termios[14], termios[15]])
+}
+
+fn sys_chmod(path: u64, mode: u64) -> Result<i64, i64> {
+    let path = uaccess::read_path(path)?;
+    process::with_context(|context| {
+        context.chmod_path(path.as_str(), mode as u32).map(|_| 0)
+    })?
+}
+
+fn sys_fchmod(fd: u64, mode: u64) -> Result<i64, i64> {
+    process::with_context(|context| context.fchmod(fd, mode as u32).map(|_| 0))?
+}
+
+fn sys_statfs(path: u64, buffer: u64) -> Result<i64, i64> {
+    let path = uaccess::read_path(path)?;
+    let mut statfs = [0u8; STATFS_SIZE];
+    process::with_context(|context| context.statfs_path(path.as_str(), &mut statfs))??;
+    uaccess::copy_to_user(buffer, &statfs)?;
+    Ok(0)
+}
+
+fn sys_fstatfs(fd: u64, buffer: u64) -> Result<i64, i64> {
+    let mut statfs = [0u8; STATFS_SIZE];
+    process::with_context(|context| context.statfs_fd(fd, &mut statfs))??;
+    uaccess::copy_to_user(buffer, &statfs)?;
+    Ok(0)
+}
+
 fn sys_ioctl(fd: u64, request: u64, argument: u64) -> Result<i64, i64> {
     process::with_context(|context| context.fd_kind(fd))??;
     match request {
         TCGETS => {
-            // Linux `struct termios` (36 bytes) with sane canonical defaults.
-            let mut termios = [0u8; 36];
-            termios[0..4].copy_from_slice(&0x0000_0500u32.to_le_bytes()); // ICRNL|IXON
-            termios[4..8].copy_from_slice(&0x0000_0001u32.to_le_bytes()); // OPOST
-            termios[8..12].copy_from_slice(&0x0030_00BDu32.to_le_bytes()); // CS8|CREAD|B38400-ish
-            termios[12..16].copy_from_slice(&0x0000_801Bu32.to_le_bytes()); // ICANON|ECHO|ECHOE|ISIG|IEXTEN
-            termios[17] = 3; // VINTR
-            termios[18] = 28; // VQUIT
-            termios[19] = 127; // VERASE
-            termios[20] = 21; // VKILL
-            termios[21] = 4; // VEOF
-            termios[23] = 1; // VMIN
+            let termios = termios_snapshot();
             uaccess::copy_to_user(argument, &termios)?;
             Ok(0)
         }
-        TCSETS => {
+        TCSETS | TCSETSW | TCSETSF => {
             let mut termios = [0u8; 36];
             uaccess::copy_from_user(&mut termios, argument)?;
+            *TERMIOS.lock() = termios;
             Ok(0)
         }
         TIOCGWINSZ => {

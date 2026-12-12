@@ -82,6 +82,13 @@ pub fn input_ready() -> bool {
     serial::data_ready() || crate::drivers::keyboard::has_data()
 }
 
+/// One non-blocking input byte from COM1, the PS/2 keyboard or a USB HID
+/// device, if any is already queued.
+pub fn try_read_byte() -> Option<u8> {
+    crate::drivers::usb::poll();
+    serial::try_read_byte().or_else(crate::drivers::keyboard::try_read)
+}
+
 /// Block until one byte arrives from COM1 or the PS/2 keyboard.
 ///
 /// Interrupts are explicitly enabled while waiting because the `syscall`

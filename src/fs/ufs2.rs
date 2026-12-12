@@ -1104,6 +1104,15 @@ impl<'a> Ufs<'a> {
         Ok(())
     }
 
+    /// Replace only the permission bits (including setuid/setgid/sticky) of
+    /// `path`, preserving the file type — the operation behind `chmod`.
+    pub fn set_mode(&mut self, path: &str, mode: u16) -> Result<(), UfsError> {
+        let mut inode = self.lookup(path)?;
+        inode.mode = (inode.mode & !0o7777) | (mode & 0o7777);
+        self.write_inode(&inode);
+        Ok(())
+    }
+
     pub fn truncate(&mut self, path: &str) -> Result<(), UfsError> {
         let mut inode = self.lookup(path)?;
         if inode.is_dir() {
@@ -1328,6 +1337,26 @@ mod tests {
         assert_eq!(read, data);
         fs.truncate("big.bin").unwrap();
         assert_eq!(fs.lookup_meta("big.bin").unwrap().size, 0);
+    }
+
+    #[test]
+    fn set_mode_changes_only_permission_bits() {
+        let mut disk = image();
+        let mut fs = Ufs::new(&mut disk);
+        fs.format().unwrap();
+        fs.write_file("note.txt", b"data", 0o644).unwrap();
+        assert_eq!(fs.lookup_meta("note.txt").unwrap().mode & 0o7777, 0o644);
+        fs.set_mode("note.txt", 0o600).unwrap();
+        let meta = fs.lookup_meta("note.txt").unwrap();
+        assert_eq!(meta.mode & 0o7777, 0o600);
+        assert!(meta.is_file());
+        // Type bits survive a mode change on a directory too.
+        fs.mkdir("sub", 0o755).unwrap();
+        fs.set_mode("sub", 0o2755).unwrap();
+        let dir = fs.lookup_meta("sub").unwrap();
+        assert_eq!(dir.mode & 0o7777, 0o2755);
+        assert!(dir.is_dir());
+        assert_eq!(fs.set_mode("missing", 0o644), Err(UfsError::NotFound));
     }
 
     #[test]

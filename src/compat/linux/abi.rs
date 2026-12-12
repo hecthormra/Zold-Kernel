@@ -83,6 +83,10 @@ pub const SYS_PRLIMIT64: u64 = 302;
 pub const SYS_GETRANDOM: u64 = 318;
 pub const SYS_STATX: u64 = 332;
 pub const SYS_RSEQ: u64 = 334;
+pub const SYS_CHMOD: u64 = 90;
+pub const SYS_FCHMOD: u64 = 91;
+pub const SYS_STATFS: u64 = 137;
+pub const SYS_FSTATFS: u64 = 138;
 
 // ---------------------------------------------------------------------------
 // errno values (returned as negative i64)
@@ -177,7 +181,21 @@ pub const POLLHUP: i16 = 0x0010;
 
 pub const TCGETS: u64 = 0x5401;
 pub const TCSETS: u64 = 0x5402;
+pub const TCSETSW: u64 = 0x5403;
+pub const TCSETSF: u64 = 0x5404;
 pub const TIOCGWINSZ: u64 = 0x5413;
+
+/// `struct statfs` field selectors and termios flag bits (x86_64 UAPI).
+pub const STATFS_SIZE: usize = 112;
+/// c_lflag bits.
+pub const TERM_ISIG: u32 = 0x0001;
+pub const TERM_ICANON: u32 = 0x0002;
+pub const TERM_ECHO: u32 = 0x0008;
+pub const TERM_ECHOE: u32 = 0x0010;
+pub const TERM_IEXTEN: u32 = 0x8000;
+/// c_iflag bits.
+pub const TERM_IXON: u32 = 0x0400;
+pub const TERM_ICRNL: u32 = 0x0100;
 
 pub const RLIM_INFINITY: u64 = u64::MAX;
 
