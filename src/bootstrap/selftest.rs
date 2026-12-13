@@ -4,7 +4,7 @@
 //! live allocator, page tables and timer.  Host unit tests cover the pure
 //! algorithms; this module proves that the integrated kernel still behaves.
 
-use crate::arch::x86_64::paging::{self, PAGE_SIZE};
+use crate::arch::x86_64::paging::{self, PAGE_SIZE, PTE_NO_EXECUTE, PTE_PRESENT, PTE_WRITABLE};
 use crate::boot::phys_to_virt;
 use crate::drivers::pit;
 use crate::memory;
@@ -211,7 +211,88 @@ fn check_paging(report: &mut Report) -> bool {
         return false;
     }
 
-    report.pass("page-table translation of heap and direct map");
+    // W^X split of the kernel image: text RX, rodata R, data RW+NX.
+    let nx = crate::cpu::nx_enabled();
+    let text_page = check_paging as *const () as u64 & !(PAGE_SIZE - 1);
+    let rodata: &[u8] = b"zold-wx-rodata";
+    let rodata_page = rodata.as_ptr() as u64 & !(PAGE_SIZE - 1);
+    if !wx_flags_ok(text_page, true, false, nx)
+        || !wx_flags_ok(rodata_page, false, false, nx)
+        || !wx_flags_ok(data_probe_page(), false, true, nx)
+    {
+        report.fail(
+            "paging",
+            format_args!("kernel image is not split W^X (text/rodata/data flags wrong)"),
+        );
+        return false;
+    }
+
+    // The guard page right before .rodata must be unmapped.
+    extern "C" {
+        static __kernel_rodata_start: u8;
+    }
+    let guard = (core::ptr::addr_of!(__kernel_rodata_start) as u64) - PAGE_SIZE;
+    if paging::translate(guard).is_some() {
+        report.fail("paging", format_args!("section guard page is mapped"));
+        return false;
+    }
+
+    // Fault recovery: unmap a direct-map page, then read it.  The #PF
+    // handler demand-maps it and the read completes instead of halting.
+    let Some(frame) = memory::allocate_frame() else {
+        report.fail("paging", format_args!("out of frames for fault test"));
+        return false;
+    };
+    let virt = phys_to_virt(frame.start_address());
+    // SAFETY: the frame was just allocated and is direct-mapped.
+    unsafe { core::ptr::write_volatile(virt as *mut u64, 0xDEAD_BEEF) };
+    if paging::unmap_page(virt).is_err() {
+        let _ = memory::deallocate_frame(frame);
+        report.fail("paging", format_args!("could not unmap direct page"));
+        return false;
+    }
+    let before = paging::recovered_faults();
+    // SAFETY: if the handler fails to recover, the kernel halts here and
+    // the boot smoke test fails rather than trusting a broken kernel.
+    let observed = unsafe { core::ptr::read_volatile(virt as *const u64) };
+    let recovered = paging::recovered_faults();
+    let released = memory::deallocate_frame(frame);
+    if observed != 0xDEAD_BEEF || recovered != before + 1 || !released {
+        report.fail(
+            "paging",
+            format_args!(
+                "page-fault recovery failed: value={:#x} recovered {} -> {}",
+                observed, before, recovered
+            ),
+        );
+        return false;
+    }
+
+    report.pass("page-table translation, W^X split and fault recovery");
+    true
+}
+
+static mut DATA_PROBE: u64 = 0;
+
+fn data_probe_page() -> u64 {
+    (core::ptr::addr_of!(DATA_PROBE) as u64) & !(PAGE_SIZE - 1)
+}
+
+fn wx_flags_ok(page: u64, executable: bool, writable: bool, nx: bool) -> bool {
+    let Some(flags) = paging::page_flags(page) else {
+        return false;
+    };
+    if flags & PTE_PRESENT == 0 {
+        return false;
+    }
+    if (flags & PTE_WRITABLE != 0) != writable {
+        return false;
+    }
+    // NX is only enforced when the CPU reported it; when NX is off the
+    // bit is simply not set by the protection pass.
+    if nx && (flags & PTE_NO_EXECUTE != 0) == executable {
+        return false;
+    }
     true
 }
 

@@ -22,6 +22,11 @@ SECTIONS
         KEEP(*(.multiboot))
         *(.boot.text)
         *(.boot.rodata)
+        __boot_rx_end = .;
+        /* The writable boot objects (page tables, boot stack) start on a
+         * fresh page so the code page above can be mapped read-only. */
+        . = ALIGN(4K);
+        __boot_rw_start = .;
         *(.boot.data)
         *(.boot.bss)
     }
@@ -33,18 +38,32 @@ SECTIONS
 
     .text : AT(ADDR(.text) - KERNEL_VMA)
     {
+        __kernel_text_start = .;
         *(.text .text.*)
         *(.ltext .ltext.*)
+        __kernel_text_end = .;
     }
+
+    /* One unmapped guard page between the executable text and the
+     * read-only data: the W^X split in `memory::protect_kernel_image`
+     * unmaps it, so a stray jump/write across the boundary faults on a
+     * page that has no mapping at all. */
+    . = ALIGN(4K) + 4K;
 
     .rodata : AT(ADDR(.rodata) - KERNEL_VMA)
     {
+        __kernel_rodata_start = .;
         *(.rodata .rodata.*)
         *(.lrodata .lrodata.*)
+        __kernel_rodata_end = .;
     }
+
+    /* Guard page between read-only data and writable data. */
+    . = ALIGN(4K) + 4K;
 
     .data : AT(ADDR(.data) - KERNEL_VMA)
     {
+        __kernel_data_start = .;
         *(.data .data.*)
         *(.ldata .ldata.*)
     }
@@ -58,6 +77,9 @@ SECTIONS
         __bss_end = .;
     }
 
+    /* Trailing guard page after .bss (part of the reserved kernel image,
+     * so the frame allocator never hands it out, but left unmapped). */
+    . = ALIGN(4K) + 4K;
     __kernel_end = .;
     __kernel_start_phys = __kernel_start - KERNEL_VMA;
     __kernel_end_phys = __kernel_end - KERNEL_VMA;

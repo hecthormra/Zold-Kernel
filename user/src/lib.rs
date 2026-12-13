@@ -522,22 +522,15 @@ pub fn setresgid(rgid: i64, egid: i64, sgid: i64) -> i64 {
 }
 
 /// Fill `groups` with the supplementary group list; returns the count or a
-/// negative errno.  Passing an empty slice with a null-equivalent size query
-/// is done by the kernel when `list` would be null; here an empty buffer
-/// returns the required count via `getgroups(0, NULL)` semantics only when
-/// `groups` is empty.
+/// negative errno.  An empty slice performs the `getgroups(0, NULL)` size
+/// query: the kernel then only reports how many groups there are.
 pub fn getgroups(groups: &mut [u32]) -> i64 {
-    unsafe {
-        syscall(
-            SYS_GETGROUPS,
-            groups.len() as u64,
-            groups.as_mut_ptr() as u64,
-            0,
-            0,
-            0,
-            0,
-        )
-    }
+    let ptr = if groups.is_empty() {
+        0
+    } else {
+        groups.as_mut_ptr() as u64
+    };
+    unsafe { syscall(SYS_GETGROUPS, groups.len() as u64, ptr, 0, 0, 0, 0) }
 }
 
 pub fn setgroups(groups: &[u32]) -> i64 {

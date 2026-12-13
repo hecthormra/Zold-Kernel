@@ -45,10 +45,11 @@ fn lookup_name<'a>(passwd: &'a [u8], by_uid: bool, wanted: u32) -> Option<&'a st
     for line in passwd.split(|&byte| byte == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         let mut fields = line.split(|&byte| byte == b':');
-        let name = fields.next()?;
+        // Skip malformed lines instead of aborting the whole lookup.
+        let Some(name) = fields.next() else { continue };
         let _password = fields.next();
-        let uid_field = fields.next()?;
-        let gid_field = fields.next()?;
+        let Some(uid_field) = fields.next() else { continue };
+        let Some(gid_field) = fields.next() else { continue };
         let field = if by_uid { uid_field } else { gid_field };
         let mut value: u32 = 0;
         let mut valid = !field.is_empty();

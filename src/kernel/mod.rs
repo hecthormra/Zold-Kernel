@@ -84,6 +84,23 @@ pub fn boot(magic: u32, info_ptr: u32) -> ! {
     }
     println!("[mem] heap self-check: 128 allocations, sum={}", sum);
 
+    // Replace the trampoline's 2 MiB huge pages with 4 KiB pages, then
+    // split the kernel image into W^X sections with guard pages.  Both
+    // steps need the frame allocator (done) and the heap (done).
+    let nx = cpu::nx_enabled();
+    let demoted = arch::x86_64::paging::demote_huge_direct_map()
+        .unwrap_or_else(|error| panic!("direct-map demotion failed: {:?}", error));
+    println!(
+        "[mem] direct map demoted: {} huge entries -> 4 KiB pages",
+        demoted
+    );
+    let wx = memory::protect_kernel_image(nx)
+        .unwrap_or_else(|error| panic!("kernel image protection failed: {:?}", error));
+    println!(
+        "[mem] kernel image W^X: text RX, rodata R, data/bss RW+NX, {} guard pages unmapped",
+        wx.guard_pages
+    );
+
     arch::x86_64::paging::remove_identity_map();
     println!(
         "[mem] low identity map removed; direct map active={}",

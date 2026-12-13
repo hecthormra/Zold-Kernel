@@ -106,6 +106,9 @@ fi
 send 'mkdir -p /tmp/smoke' 2
 send 'echo persisted-root > /tmp/smoke/out.txt' 2
 send 'cat /tmp/smoke/out.txt' 2
+send 'id' 2
+send 'chown 1000:1000 /tmp/smoke/out.txt' 2
+send 'chmod 600 /tmp/smoke/out.txt' 2
 send 'grep -c persisted-root /tmp/smoke/out.txt' 2
 send 'sed s/persisted/changed/ /tmp/smoke/out.txt' 2
 send 'tar -cf /tmp/smoke/a.tar /tmp/smoke/out.txt' 2
@@ -145,6 +148,7 @@ if grep -q "zold-shell-marker" "$LOG" \
     && grep -q "ztest: PASS open-close-100k" "$LOG" \
     && grep -q "ztest: PASS double-fork-wait" "$LOG" \
     && grep -q "ztest: PASS credentials" "$LOG" \
+    && grep -q "uid=0(root) gid=0(root)" "$LOG" \
     && grep -q "from-ksh" "$LOG" \
     && grep -q "pipe-works" "$LOG" \
     && grep -q "pipeline-returned" "$LOG" \

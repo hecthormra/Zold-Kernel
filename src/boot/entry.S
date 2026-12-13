@@ -202,6 +202,15 @@ boot_pdpt_high:
     .skip 4096
 boot_pd:
     .skip 4096 * 4
+/* Guard page below the boot stack: `memory::protect_kernel_image`
+ * unmaps it (and registers it as a stack guard) once the huge direct
+ * map has been demoted to 4 KiB pages, so a boot-stack overflow faults
+ * on an unmapped page instead of silently corrupting the page tables
+ * that sit right below this stack. */
+.align 4096
+.global __boot_stack_guard_start
+__boot_stack_guard_start:
+    .skip 4096
 .align 16
 boot_stack:
     .skip 16384

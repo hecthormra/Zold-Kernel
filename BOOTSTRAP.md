@@ -68,15 +68,21 @@ Rust `_start64` then:
    window, and initializes the global allocator.
 5. A first allocation self-check pushes 128 values into a `Vec`, verifies the
    sum, and drops it.
-6. `paging::remove_identity_map` clears PML4[0] and flushes the TLB. The kernel
+6. `paging::demote_huge_direct_map` replaces all 2048 2 MiB huge entries of
+   the direct map with 4 KiB page tables (permissions preserved — the IDT
+   does not exist yet, so nothing may gain NX here), and
+   `memory::protect_kernel_image` applies the W^X split: boot code and
+   `.text` RX, `.rodata` R, `.data`/`.bss` RW+NX, unmapped guard pages
+   between sections, after `.bss` and below the boot stack.
+7. `paging::remove_identity_map` clears PML4[0] and flushes the TLB. The kernel
    continues entirely on the higher-half direct map.
-7. `fs::initramfs::init` parses the embedded USTAR image built by
+8. `fs::initramfs::init` parses the embedded USTAR image built by
    `scripts/user-build.sh`.
-8. `fs::root::mount` allocates 4096 contiguous frames (16 MiB), formats a
+9. `fs::root::mount` allocates 4096 contiguous frames (16 MiB), formats a
    UFS2 volume there (`src/fs/ufs2.rs`) and seeds it from the initramfs
    archive, so `/` is writable for ring 3.  A mount failure is fatal (panic);
    the read-only initramfs facade is used only before mount and in tests.
-9. Prints `[boot] stage 2 alive: memory manager + heap + initramfs + writable root`.
+10. Prints `[boot] stage 2 alive: memory manager + heap + initramfs + writable root`.
 
 ## Stage 3 — descriptors, interrupts and time
 
@@ -140,8 +146,10 @@ Zold-Kernel 0.1.0 — ZoldOS bootstrap
        (or `loader=zold-loader 0.1.0 ... regions=7` via the independent loader)
 [mem] usable RAM reported by bootloader: 255 MiB
 [mem] frames: total=1048576 free=... used=... (... MiB free)
-[mem] heap: 2048 KiB virtual at 0xffffc00000000000, used=0 B
+[mem] heap: 4096 KiB virtual at 0xffffc00000000000, used=0 B
 [mem] heap self-check: 128 allocations, sum=8128
+[mem] direct map demoted: 2048 huge entries -> 4 KiB pages
+[mem] kernel image W^X: text RX, rodata R, data/bss RW+NX, 4 guard pages unmapped
 [mem] low identity map removed; direct map active=true
 [fs] initramfs ready: 70 regular files
 [fs] UFS2 root mounted: 16 MiB from 4096 frames, 70 files, 20 dirs, 1733 free blocks
@@ -172,7 +180,7 @@ Zold-Kernel 0.1.0 — ZoldOS bootstrap
 zold> version
 Zold-Kernel 0.1.0 — bootstrap process, kernel-mode task
 zold> mem
-heap: total=2048 KiB used=0 B free=2097152 B peak=32800 B allocs=7 frees=7
+heap: total=4096 KiB used=0 B free=4194304 B peak=32800 B allocs=7 frees=7
 frames: total=1048576 free=... used=... (... MiB free)
 zold> uptime
 ticks=... uptime=... ms (100 Hz)
@@ -197,8 +205,11 @@ zold>
   required; there is no silent read-only fallback after this point).
 * CPU exception in ring 0 → the IDT handler prints vector, error code, RIP, CS,
   RFLAGS, the main registers and (for page faults) CR2 plus decoded error bits,
-  then halts. An exception in ring 3 instead terminates the user program with a
-  fatal status and returns control to the shell.
+  then halts — except a recoverable not-present direct-map page fault, which
+  is demand-mapped and resumed, and guard-page hits, which are reported by
+  name (`kernel stack guard page hit` / `kernel section guard page hit`)
+  before halting. An exception in ring 3 instead terminates the user program
+  with a fatal status and returns control to the shell.
 * Integrated self-test failure → panic with the number of failures.
 * Double fault → IST1 provides a fresh 32 KiB stack so the report can still be
   printed.

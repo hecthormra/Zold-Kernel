@@ -3,6 +3,7 @@
 //! A 64-bit kernel still needs a GDT for the TSS and for future user segments.
 //! The TSS supplies RSP0 (user -> kernel transitions) and IST1 (double fault).
 
+use super::paging;
 use core::arch::asm;
 use core::mem::size_of;
 use core::ptr;
@@ -17,11 +18,24 @@ pub const TSS_SELECTOR: u16 = 0x28;
 
 const STACK_SIZE: usize = 32 * 1024;
 
-#[repr(align(16))]
-struct Stack([u8; STACK_SIZE]);
+/// A kernel stack with a dedicated guard page below it.  The object is
+/// page-aligned and the guard page is the first page; `init` unmaps it
+/// and registers it with the fault handler, so an overflow faults on an
+/// unmapped page instead of corrupting whatever sits below the stack.
+#[repr(align(4096))]
+struct Stack {
+    guard: [u8; 4096],
+    storage: [u8; STACK_SIZE],
+}
 
-static mut KERNEL_STACK: Stack = Stack([0; STACK_SIZE]);
-static mut DOUBLE_FAULT_STACK: Stack = Stack([0; STACK_SIZE]);
+static mut KERNEL_STACK: Stack = Stack {
+    guard: [0; 4096],
+    storage: [0; STACK_SIZE],
+};
+static mut DOUBLE_FAULT_STACK: Stack = Stack {
+    guard: [0; 4096],
+    storage: [0; STACK_SIZE],
+};
 
 #[repr(C, packed)]
 struct Tss {
@@ -69,6 +83,16 @@ struct DescriptorPointer {
 }
 
 pub fn init() {
+    // Unmap and register the guard page below each stack before the
+    // hardware ever uses them (RSP0 on the first ring transition, IST1
+    // on the first double fault).
+    for guard in [
+        ptr::addr_of!(KERNEL_STACK) as u64,
+        ptr::addr_of!(DOUBLE_FAULT_STACK) as u64,
+    ] {
+        paging::register_guard_page(guard, paging::GUARD_KIND_STACK);
+        let _ = paging::unmap_page(guard);
+    }
     let kernel_stack = stack_top(ptr::addr_of!(KERNEL_STACK) as u64);
     let double_fault_stack = stack_top(ptr::addr_of!(DOUBLE_FAULT_STACK) as u64);
 
@@ -146,5 +170,6 @@ fn tss_descriptor(base: u64, limit: u32) -> (u64, u64) {
 }
 
 fn stack_top(base: u64) -> u64 {
-    (base + STACK_SIZE as u64) & !0xF
+    // `base` is the page-aligned start of the guard page.
+    (base + 4096 + STACK_SIZE as u64) & !0xF
 }

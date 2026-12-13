@@ -6,15 +6,34 @@ All notable changes to Zold-Kernel are documented here.
 
 ### Added
 
-- Kernel uid/gid model in the compatibility layer: per-process real,
-  effective and saved ids plus supplementary groups, the
-  `setuid`/`setgid`/`setre*`/`setres*`/`getgroups`/`setgroups` and
-  `chown`/`fchown`/`lchown` calls, per-file owners stored in UFS2 inodes,
-  and permission checks on open/create/mkdir/unlink/chmod/chown/chdir/exec.
-  The native `login` now drops privileges to the authenticated account
-  (ids/home/shell from `/etc/passwd`) before execing its shell, and the
-  `id`/`chmod`/`chown` applets make `zold-user-permision` a real build.
-  `ztest` covers the enforcement (`credentials` case).
+- Real memory protection (0.2.0): the trampoline's 2 MiB huge-page direct
+  map is demoted to 4 KiB page tables once the heap is up
+  (`paging::demote_huge_direct_map`, 2048 tables), and the kernel image is
+  split W^X (`memory::protect_kernel_image`): boot code and `.text` RX,
+  `.rodata` read-only, `.data`/`.bss` RW+NX, with unmapped guard pages
+  between sections and after `.bss`.  Every kernel stack (boot, TSS RSP0,
+  IST1 double-fault, bootstrap process) got a registered guard page below
+  it.  Ring-0 not-present page faults on the direct map are now recovered
+  by demand-mapping the page and resuming (counted in
+  `paging::recovered_faults`, exercised by the paging self-test); guard
+  hits are reported by name.  Heap allocation failures are counted in the
+  heap stats and reported as `[oom]` on the serial console with the failed
+  layout before the kernel stops.  All boot paths (GRUB, zold-loader,
+  zold-loader-efi) and the full `make check` suite pass with the split.
+
+- Kernel uid/gid model in the compat layer: per-process real/effective/
+  saved user and group ids plus supplementary groups, the `getuid`/
+  `setuid`/`setgid`/`setre*`/`setres*`/`getgroups`/`setgroups`/`chown`
+  family, and UFS2 inodes carrying real owners (previously written as 0).
+  Open/create/mkdir/unlink/chmod/chown/chdir/exec now enforce permissions
+  (owner/group/other classes, sticky-directory removal, owner-only chmod),
+  files are created with the creator's euid/egid, and the native `login`
+  resolves the account in `/etc/passwd` and drops privileges with
+  `setgroups`/`setgid`/`setuid` before execing the user's shell.  New
+  native applets `id`, `chmod` and `chown` (the `zold-user-permision`
+  recipe is a real build now), and `ztest` gained a credentials case
+  (mode-0600 file refused to a dropped uid, readable again as root)
+  covered by `shell-smoke.sh`.
 - Native `ztest` binary and `shell-smoke.sh` steps covering the five
   regression cases: a 512 MiB `mmap` answered without a panic, 100000
   open/close cycles, nested `fork`/`wait`, `cat /bin/ksh | true` returning to

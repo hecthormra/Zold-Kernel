@@ -7,7 +7,9 @@
 
 use crate::sync::SpinLock;
 use core::alloc::{GlobalAlloc, Layout};
+use core::fmt::{self, Write as _};
 use core::ptr;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Virtual window reserved for the bootstrap heap.
 pub const HEAP_BASE: u64 = 0xFFFF_C000_0000_0000;
@@ -40,6 +42,9 @@ pub struct Heap {
     peak: usize,
     allocations: usize,
     frees: usize,
+    oom_events: usize,
+    last_oom_size: usize,
+    last_oom_align: usize,
     initialized: bool,
 }
 
@@ -54,6 +59,10 @@ pub struct HeapStats {
     pub peak_bytes: usize,
     pub allocations: usize,
     pub frees: usize,
+    /// Allocation requests the heap had to refuse (no fitting block).
+    pub oom_events: usize,
+    pub last_oom_size: usize,
+    pub last_oom_align: usize,
 }
 
 impl Heap {
@@ -66,6 +75,9 @@ impl Heap {
             peak: 0,
             allocations: 0,
             frees: 0,
+            oom_events: 0,
+            last_oom_size: 0,
+            last_oom_align: 0,
             initialized: false,
         }
     }
@@ -101,6 +113,9 @@ impl Heap {
         self.peak = 0;
         self.allocations = 0;
         self.frees = 0;
+        self.oom_events = 0;
+        self.last_oom_size = 0;
+        self.last_oom_align = 0;
         self.initialized = true;
         true
     }
@@ -113,7 +128,17 @@ impl Heap {
             peak_bytes: self.peak,
             allocations: self.allocations,
             frees: self.frees,
+            oom_events: self.oom_events,
+            last_oom_size: self.last_oom_size,
+            last_oom_align: self.last_oom_align,
         }
+    }
+
+    fn record_oom(&mut self, layout: Layout) -> *mut u8 {
+        self.oom_events += 1;
+        self.last_oom_size = layout.size();
+        self.last_oom_align = layout.align();
+        ptr::null_mut()
     }
 
     /// Allocate memory.  Returns null when the layout cannot be satisfied.
@@ -127,7 +152,7 @@ impl Heap {
         }
         let align = layout.align().max(16);
         let Some(payload) = align_up_checked(layout.size(), 16) else {
-            return ptr::null_mut();
+            return self.record_oom(layout);
         };
 
         let mut prev: *mut FreeBlock = ptr::null_mut();
@@ -138,16 +163,16 @@ impl Heap {
                 (current as usize, (*current).size, (*current).next)
             };
             let Some(block_end) = block_start.checked_add(block_size) else {
-                return ptr::null_mut();
+                return self.record_oom(layout);
             };
             let Some(header_end) = block_start.checked_add(HEADER_SIZE) else {
-                return ptr::null_mut();
+                return self.record_oom(layout);
             };
             let Some(user_start) = align_up_checked(header_end, align) else {
-                return ptr::null_mut();
+                return self.record_oom(layout);
             };
             let Some(used_end) = user_start.checked_add(payload) else {
-                return ptr::null_mut();
+                return self.record_oom(layout);
             };
 
             if used_end <= block_end {
@@ -199,7 +224,7 @@ impl Heap {
             prev = current;
             current = next;
         }
-        ptr::null_mut()
+        self.record_oom(layout)
     }
 
     /// # Safety
@@ -287,15 +312,61 @@ static HEAP: SpinLock<Heap> = SpinLock::new(Heap::new());
 
 struct GlobalHeap;
 
+#[cfg(not(test))]
+static OOM_REPORTING: AtomicBool = AtomicBool::new(false);
+
+/// Minimal `fmt::Write` over the raw serial port: no allocation and no
+/// locks, so it is safe to run from the allocation-failure path.
+#[cfg(not(test))]
+struct SerialWriter;
+
+#[cfg(not(test))]
+impl fmt::Write for SerialWriter {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        crate::drivers::serial::write_str(s);
+        Ok(())
+    }
+}
+
 unsafe impl GlobalAlloc for GlobalHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        HEAP.lock().alloc(layout)
+        let ptr = HEAP.lock().alloc(layout);
+        if ptr.is_null() {
+            // OOM hook: `Heap::alloc` already counted the failure; report
+            // it on the serial console before the alloc crate turns the
+            // null result into its default allocation-error panic.  The
+            // heap lock is not held here and the report path allocates
+            // nothing, so it cannot recurse.
+            #[cfg(not(test))]
+            self.report_oom(layout);
+        }
+        ptr
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
         // SAFETY: the global allocator contract guarantees `ptr` was returned
         // by `alloc` and has not been freed.
         unsafe { HEAP.lock().dealloc(ptr) };
+    }
+}
+
+#[cfg(not(test))]
+impl GlobalHeap {
+    fn report_oom(&self, layout: Layout) {
+        if OOM_REPORTING.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let stats = HEAP.lock().stats();
+        let _ = write!(
+            SerialWriter,
+            "\n[oom] kernel heap exhausted: requested {} bytes (align {}), used {}/{} bytes, event {}\n",
+            layout.size(),
+            layout.align(),
+            stats.used_bytes,
+            stats.total_bytes,
+            stats.oom_events
+        );
+        OOM_REPORTING.store(false, Ordering::SeqCst);
     }
 }
 
@@ -387,6 +458,10 @@ mod tests {
         let (_storage, mut heap) = test_heap(16 * 1024);
         let layout = Layout::from_size_align(1024 * 1024, 16).unwrap();
         assert!(heap.alloc(layout).is_null());
+        let stats = heap.stats();
+        assert_eq!(stats.oom_events, 1);
+        assert_eq!(stats.last_oom_size, 1024 * 1024);
+        assert_eq!(stats.last_oom_align, 16);
     }
 
     #[test]

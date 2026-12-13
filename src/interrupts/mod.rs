@@ -3,7 +3,7 @@
 //! Assembly stubs normalize every entry into an `InterruptFrame`; this module
 //! dispatches CPU exceptions, hardware IRQs and the reserved syscall gate.
 
-use crate::arch::x86_64::{disable_interrupts, gdt, idt, paging};
+use crate::arch::x86_64::{disable_interrupts, enable_interrupts, gdt, idt, paging};
 use crate::console;
 use crate::drivers::{keyboard, pit};
 use core::arch::{asm, global_asm};
@@ -89,7 +89,7 @@ fn handle_irq(irq: u8) {
     pic::eoi(irq);
 }
 
-fn handle_exception(frame: &InterruptFrame) -> ! {
+fn handle_exception(frame: &InterruptFrame) {
     unsafe { disable_interrupts() };
 
     let vector = frame.vector as usize;
@@ -107,6 +107,51 @@ fn handle_exception(frame: &InterruptFrame) -> ! {
         unsafe { crate::arch::x86_64::exit_user_mode(128 + vector as i32) }
     }
 
+    // Ring-0 page faults that are recoverable: a not-present direct-map
+    // page is demand-mapped and execution resumes, while a registered
+    // guard page (kernel stack or section boundary) is reported by name
+    // before halting — neither can be recovered by mapping.
+    if vector == 14 {
+        let cr2: u64;
+        // SAFETY: reading CR2 is side-effect free.
+        unsafe { asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags)) };
+        match paging::guard_kind(cr2) {
+            paging::GUARD_KIND_STACK => {
+                console::panic_print(format_args!(
+                    "\n[exception] kernel stack guard page hit at {:#018x} (stack overflow)\n",
+                    cr2
+                ));
+                dump_frame(frame);
+                crate::arch::x86_64::halt_forever()
+            }
+            paging::GUARD_KIND_SECTION => {
+                console::panic_print(format_args!(
+                    "\n[exception] kernel section guard page hit at {:#018x}\n",
+                    cr2
+                ));
+                dump_frame(frame);
+                crate::arch::x86_64::halt_forever()
+            }
+            _ => {}
+        }
+        if paging::try_demand_map_direct(cr2, crate::cpu::nx_enabled()) {
+            // Restore the interrupt flag the faulting context had; the
+            // stubs resume it with `iretq` once we return.
+            if frame.rflags & 0x200 != 0 {
+                // SAFETY: the interrupted context ran with interrupts on.
+                unsafe { enable_interrupts() };
+            }
+            return;
+        }
+    }
+
+    dump_frame(frame);
+    console::panic_print(format_args!("            system halted\n"));
+    crate::arch::x86_64::halt_forever()
+}
+
+fn dump_frame(frame: &InterruptFrame) {
+    let vector = frame.vector as usize;
     console::panic_print(format_args!(
         "\n[exception] {} (vector {}) error={:#018x} rip={:#018x} cs={:#x} rflags={:#018x}\n",
         exception_name(vector),
@@ -135,8 +180,6 @@ fn handle_exception(frame: &InterruptFrame) -> ! {
         ));
         let _ = paging::translate(cr2);
     }
-    console::panic_print(format_args!("            system halted\n"));
-    crate::arch::x86_64::halt_forever()
 }
 
 fn handle_unknown(frame: &InterruptFrame) -> ! {

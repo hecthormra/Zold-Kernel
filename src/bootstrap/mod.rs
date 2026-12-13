@@ -12,23 +12,38 @@ pub mod shell;
 use crate::println;
 
 /// Dedicated stack for the first process.  It is part of the kernel image and
-/// therefore already mapped.
+/// therefore already mapped, except for the guard page below it, which
+/// `run` unmaps before the stack is used.
 const PROCESS_STACK_SIZE: usize = 64 * 1024;
 
-#[repr(align(16))]
-struct ProcessStack([u8; PROCESS_STACK_SIZE]);
+#[repr(align(4096))]
+struct ProcessStack {
+    guard: [u8; 4096],
+    storage: [u8; PROCESS_STACK_SIZE],
+}
 
-static mut PROCESS_STACK: ProcessStack = ProcessStack([0; PROCESS_STACK_SIZE]);
+static mut PROCESS_STACK: ProcessStack = ProcessStack {
+    guard: [0; 4096],
+    storage: [0; PROCESS_STACK_SIZE],
+};
 
 /// Enter the bootstrap process.  Never returns.
 pub fn run() -> ! {
     println!();
     println!("[init] preparing first kernel process");
 
+    // Unmap and register the guard page below the process stack.
+    let guard = core::ptr::addr_of!(PROCESS_STACK) as u64;
+    crate::arch::x86_64::paging::register_guard_page(
+        guard,
+        crate::arch::x86_64::paging::GUARD_KIND_STACK,
+    );
+    let _ = crate::arch::x86_64::paging::unmap_page(guard);
+
     // SAFETY: the stack is static storage owned exclusively by this process and
     // is never used again by the boot path.
     let stack = unsafe { &mut *core::ptr::addr_of_mut!(PROCESS_STACK) };
-    let process = process::Process::new("bootstrap", &mut stack.0, process_main);
+    let process = process::Process::new("bootstrap", &mut stack.storage, process_main);
 
     println!(
         "[init] process '{}' stack top={:#018x} size={} KiB",

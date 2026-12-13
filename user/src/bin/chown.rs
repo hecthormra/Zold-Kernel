@@ -46,13 +46,26 @@ fn lookup_account(passwd: &[u8], name: &str, want_uid: bool) -> Option<u32> {
     for line in passwd.split(|&byte| byte == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         let mut fields = line.split(|&byte| byte == b':');
-        let user = fields.next()?;
+        // Skip malformed lines instead of aborting the whole lookup.
+        let Some(user) = fields.next() else { continue };
         if core::str::from_utf8(user).ok() != Some(name) {
             continue;
         }
         let _password = fields.next();
-        let uid = parse_decimal(core::str::from_utf8(fields.next()?).ok()?)?;
-        let gid = parse_decimal(core::str::from_utf8(fields.next()?).ok()?)?;
+        let Some(uid) = fields
+            .next()
+            .and_then(|field| core::str::from_utf8(field).ok())
+            .and_then(parse_decimal)
+        else {
+            continue;
+        };
+        let Some(gid) = fields
+            .next()
+            .and_then(|field| core::str::from_utf8(field).ok())
+            .and_then(parse_decimal)
+        else {
+            continue;
+        };
         return Some(if want_uid { uid } else { gid });
     }
     None

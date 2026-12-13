@@ -129,9 +129,15 @@ fn lookup_account<'a>(passwd: &'a [u8], name: &[u8]) -> Option<Account<'a>> {
         if fields.next() != Some(name) {
             continue;
         }
-        let _password = fields.next()?;
-        let uid = parse_decimal(fields.next()?)?;
-        let gid = parse_decimal(fields.next()?)?;
+        // A malformed account line is skipped; if no well-formed entry
+        // matches, the caller still fails closed below.
+        let Some(_password) = fields.next() else { continue };
+        let Some(uid) = fields.next().and_then(parse_decimal) else {
+            continue;
+        };
+        let Some(gid) = fields.next().and_then(parse_decimal) else {
+            continue;
+        };
         let _gecos = fields.next();
         let home = fields.next().unwrap_or(b"/");
         let shell = fields.next().unwrap_or(b"/bin/ksh");

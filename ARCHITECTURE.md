@@ -48,6 +48,19 @@ page tables from the frame allocator and accesses them through the direct map.
 `translate` understands 1 GiB and 2 MiB huge pages, so it correctly reports the
 identity mapping installed by the trampoline.
 
+Once the heap exists (stage 2), `paging::demote_huge_direct_map` replaces
+every 2 MiB huge entry of the direct map with a 4 KiB page table (2048 tables,
+8 MiB of frames) preserving the old permissions, and
+`memory::protect_kernel_image` then applies the W^X split section by section:
+boot code and `.text` are read-only/executable, `.rodata` is read-only,
+`.data`/`.bss` are read/write with NX, and one unmapped guard page sits
+between sections and after `.bss`.  The demotion deliberately keeps the old
+permissions — it runs before the IDT exists, so marking the executing text
+NX there would triple-fault — NX arrives only with the per-section pass.
+Pages unmapped later can be re-created on demand by the page-fault handler
+(see §6), which is what makes the direct map a demand-mapped 4 KiB window
+rather than a fixed huge-page one.
+
 ## 3. Physical memory
 
 ### 3.1 Frame allocator
@@ -120,7 +133,14 @@ The TSS provides RSP0 (future user → kernel transitions) and IST1, a dedicated
   code, saves all general-purpose registers, saves/restores SSE state with
   `fxsave64`/`fxrstor64`, and calls `interrupt_dispatch`.
 * Exceptions print the vector, error code, RIP, CS, RFLAGS and the main
-  registers. Page faults additionally decode CR2 and the error bits, then halt.
+  registers. Page faults additionally decode CR2 and the error bits. A ring-0
+  not-present fault on the direct map is recoverable: the handler
+  demand-maps the 4 KiB page (`paging::try_demand_map_direct`, lock-free,
+  counted in `recovered_faults`) and returns so the faulting instruction
+  retries. Hits on a registered guard page — below a kernel stack or between
+  kernel sections — are reported by name (`kernel stack guard page hit` /
+  `kernel section guard page hit`) and halt, as do protection faults that
+  mapping cannot fix.
 * PIC: both 8259s are remapped to `0x20`/`0x28`; only IRQ0 (PIT) and IRQ1
   (keyboard) are unmasked. EOI is sent to the slave when required.
 * PIT: channel 0 in mode 3, 100 Hz. `sleep_ms` waits on the monotonic tick
@@ -161,7 +181,9 @@ point. The entry point runs five integrated self-tests:
 1. frame allocate → direct-map write/read → release;
 2. contiguous four-frame allocation;
 3. heap grow/fill/coalesce;
-4. page-table translation of the heap and direct map;
+4. page-table translation of the heap and direct map, the W^X flags of the
+   kernel sections, an unmapped section guard page, and a deliberate
+   direct-map page fault that the handler must recover by demand-mapping;
 5. PIT interrupt delivery.
 
 Any failure panics. On success the process prints `stage 4 alive` and starts
@@ -188,9 +210,10 @@ executes `/etc/kinit.d/*.sh` through the native `/bin/ksh`, including an
 
 ## 10. Testing
 
-* **Host unit tests:** `./scripts/test.sh` — 39 tests covering Multiboot2
-  parsing, the frame allocator, the heap, page-table index arithmetic, the
-  spin lock, the USTAR parser, the ELF parser and the UFS2 formatter/allocator.
+* **Host unit tests:** `./scripts/test.sh` — 43 tests covering Multiboot2
+  parsing, the frame allocator, the heap (including OOM accounting), the
+  paging guard-page registry and index arithmetic, the spin lock, the USTAR
+  parser, the ELF parser and the UFS2 formatter/allocator.
 * **Boot smoke test:** `./scripts/smoke.sh` — boots the ISO in QEMU and requires
   a `[boot] stage N alive` banner, the compatibility banner and a successful
   ring-3 run.
@@ -242,6 +265,16 @@ the Zold core does not depend on it. Highlights:
   identity/time queries.  File operations route through the writable UFS2
   root (`src/fs/root.rs`); UFS errors map to `errno` (`map_ufs_error`) and
   writes past the in-RAM disk report `ENOSPC`.
+* Credentials: every process carries real/effective/saved uid/gid plus
+  supplementary groups (inherited across `fork`/`execve`), with the
+  `getuid`/`geteuid`/`getgid`/`getegid`, `setuid`/`setgid`, `setre*`,
+  `setres*`, `getgroups`/`setgroups` and `chown`/`lchown`/`fchown` calls.
+  UFS2 inodes store their owner, new files/directories take the creator's
+  effective ids, and open/create/mkdir/unlink/chmod/chown/chdir/exec check
+  permissions against the mode (owner/group/other classes, root bypass
+  except execute-needs-an-x-bit, sticky-directory removal, owner-only
+  chmod).  The native `login` uses this to drop to the `/etc/passwd`
+  account's ids before execing its shell.
 * Native ring-3 programs live in `user/` (`zoldrt` runtime: hello,
   coreutils subset including `mkdir`/`rm`/`touch`, the `ksh` shell and the
   `kinit` init stub). `ksh` re-enters `execve` for shell scripts via

@@ -58,7 +58,7 @@ freestanding ELF: no Linux ABI, no libc, custom entry point and linker script.
 ./scripts/run.sh         # boot in QEMU, serial console on the terminal
 ./scripts/run.sh --gui   # boot with a QEMU window (VGA console visible)
 ./scripts/run-uefi.sh    # boot the hybrid ISO under OVMF/EDK2
-./scripts/test.sh        # host unit tests (42 kernel tests + SHA-512-crypt vectors)
+./scripts/test.sh        # host unit tests (43 kernel tests + SHA-512-crypt vectors)
 ./scripts/smoke.sh       # headless boot test, checks stage banner + ring 3
 ./scripts/shell-smoke.sh # boots, drives kernel shell + ksh + kpkg + ztest regressions
 ./scripts/kpkg-test.sh   # host test of the shell-script package manager
@@ -71,6 +71,14 @@ make check               # unit + kpkg + boot + shell + loader + EFI + USB tests
 At boot the kernel also mounts a writable UFS2 root filesystem on a 16 MiB
 in-RAM disk and seeds it from the initramfs, so `/` is writable in ring 3
 (redirections, `mkdir`, `append`, ... all persist for the boot session).
+
+Memory protection (0.2.0): after the heap comes up, the trampoline's 2 MiB
+huge-page direct map is demoted to 4 KiB pages and the kernel image is split
+W^X — text RX, rodata read-only, data/bss RW+NX — with unmapped guard pages
+between sections and below every kernel stack (boot, RSP0, IST1, bootstrap
+process). Ring-0 not-present page faults on the direct map are recovered by
+demand-mapping the page; heap exhaustion is reported as `[oom]` on the
+serial console with the failed allocation layout.
 
 The serial console is COM1 at 115200 8N1. The shell accepts input from the PS/2
 keyboard and from COM1, so it can be used with or without a graphical display.
@@ -158,9 +166,8 @@ loader/                  # independent zold-loader bootloader (BIOS MBR + stage 
 loader-efi/              # independent zold-loader-efi bootloader (freestanding Rust UEFI app)
 user/                    # native Rust ring-3 programs: hello, coreutils subset,
 │                        #   ksh (native shell), kinit (init stub), login
-│                        #   (SHA-512-crypt /etc/shadow auth, drops to the
-│                        #   account uid/gid), ps, stty, df, uptime, id,
-│                        #   chmod, chown, ztest (regression suite)
+│                        #   (SHA-512-crypt auth + setuid-family credential
+│                        #   drop), id/chmod/chown, ps, stty, df, uptime
 kports/                  # out-of-tree package recipes: kpkg, kinit-rc, kcc,
                          #   klibc, jails, kash/ksh/kzsh, rust-minimal, ...
 ```
