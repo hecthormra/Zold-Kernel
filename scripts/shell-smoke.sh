@@ -65,6 +65,18 @@ send() {
     sleep "${2:-2}"
 }
 
+wait_for_log() {
+    # $1 = extended regex, $2 = timeout seconds
+    waited=0
+    until grep -Eq "$1" "$LOG" 2>/dev/null; do
+        if [ "$waited" -ge "$2" ]; then
+            return 1
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+}
+
 send 'test' 3
 send 'echo zold-shell-marker' 2
 send 'uptime' 2
@@ -75,9 +87,22 @@ send 'run /bin/stty -a' 2
 send 'ls /bin' 2
 send 'cat /etc/motd' 2
 send 'run /bin/hello' 3
+send 'run /bin/ztest' 1
+if ! wait_for_log 'ztest: (all native cases passed|FAIL)' 240; then
+    echo "shell-smoke: FAIL (ztest did not finish)" >&2
+    sed -n '/Interactive shell/,$p' "$LOG" >&2 || true
+    exit 1
+fi
 send 'ksh' 3
 send 'echo from-ksh' 2
 send 'echo pipe-works | cat' 3
+send 'cat /bin/ksh | true' 8
+send 'echo pipeline-returned' 1
+if ! wait_for_log 'pipeline-returned' 30; then
+    echo "shell-smoke: FAIL (pipeline did not return to the prompt)" >&2
+    sed -n '/Interactive shell/,$p' "$LOG" >&2 || true
+    exit 1
+fi
 send 'mkdir -p /tmp/smoke' 2
 send 'echo persisted-root > /tmp/smoke/out.txt' 2
 send 'cat /tmp/smoke/out.txt' 2
@@ -85,6 +110,12 @@ send 'grep -c persisted-root /tmp/smoke/out.txt' 2
 send 'sed s/persisted/changed/ /tmp/smoke/out.txt' 2
 send 'tar -cf /tmp/smoke/a.tar /tmp/smoke/out.txt' 2
 send 'tar -tf /tmp/smoke/a.tar' 2
+send 'echo tar-listed' 1
+if ! wait_for_log 'tar-listed' 30; then
+    echo "shell-smoke: FAIL (tar listing did not return to the prompt)" >&2
+    sed -n '/Interactive shell/,$p' "$LOG" >&2 || true
+    exit 1
+fi
 send 'wc -l /etc/motd' 2
 send 'uname -r' 2
 send 'if test -f /tmp/smoke/out.txt; then echo test-ok; fi' 2
@@ -110,12 +141,18 @@ if grep -q "zold-shell-marker" "$LOG" \
     && grep -q "\[user\] hello from ring 3" "$LOG" \
     && grep -q "\[user\] all compatibility checks passed" "$LOG" \
     && grep -q "\[shell\] /bin/hello exited with status 0" "$LOG" \
+    && grep -q "ztest: all native cases passed" "$LOG" \
+    && grep -q "ztest: PASS open-close-100k" "$LOG" \
+    && grep -q "ztest: PASS double-fork-wait" "$LOG" \
     && grep -q "from-ksh" "$LOG" \
     && grep -q "pipe-works" "$LOG" \
+    && grep -q "pipeline-returned" "$LOG" \
     && grep -q "persisted-root" "$LOG" \
     && grep -q "\[ufs\] self-test passed" "$LOG" \
     && grep -q "changed-root" "$LOG" \
     && grep -q "^tmp/smoke/out.txt" "$LOG" \
+    && grep -q "tar-listed" "$LOG" \
+    && ! grep -q "tar: truncated archive" "$LOG" \
     && grep -q "1 /etc/motd" "$LOG" \
     && grep -q "test-ok" "$LOG" \
     && grep -q "^0\.2\.0" "$LOG" \

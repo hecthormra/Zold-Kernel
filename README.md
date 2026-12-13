@@ -60,7 +60,7 @@ freestanding ELF: no Linux ABI, no libc, custom entry point and linker script.
 ./scripts/run-uefi.sh    # boot the hybrid ISO under OVMF/EDK2
 ./scripts/test.sh        # host unit tests (42 kernel tests + SHA-512-crypt vectors)
 ./scripts/smoke.sh       # headless boot test, checks stage banner + ring 3
-./scripts/shell-smoke.sh # boots, drives kernel shell + ksh + kpkg in ring 3
+./scripts/shell-smoke.sh # boots, drives kernel shell + ksh + kpkg + ztest regressions
 ./scripts/kpkg-test.sh   # host test of the shell-script package manager
 ./scripts/loader-smoke.sh # boots the zold-loader image (no GRUB) in QEMU
 ./scripts/efi-smoke.sh   # real UEFI boot under OVMF (GOP framebuffer, ring 3)

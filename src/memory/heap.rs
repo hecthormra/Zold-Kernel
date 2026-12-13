@@ -11,7 +11,7 @@ use core::ptr;
 
 /// Virtual window reserved for the bootstrap heap.
 pub const HEAP_BASE: u64 = 0xFFFF_C000_0000_0000;
-pub const HEAP_SIZE: usize = 2 * 1024 * 1024;
+pub const HEAP_SIZE: usize = 4 * 1024 * 1024;
 pub const HEAP_PAGES: usize = HEAP_SIZE / 4096;
 
 const HEADER_SIZE: usize = 32;

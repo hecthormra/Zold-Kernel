@@ -23,30 +23,32 @@ fn cpath<'a>(text: &str, buffer: &'a mut [u8; 512]) -> &'a [u8] {
 }
 
 fn put_octal(field: &mut [u8], value: u64) {
-    // USTAR numeric fields: zero-padded octal, NUL terminated.
+    // USTAR numeric fields: zero-padded octal, NUL terminated.  The digits
+    // are right-aligned inside the fixed-width field, so 15 becomes
+    // "00000000017" and not "17000000000".
     let digits = field.len().saturating_sub(1);
-    let mut tmp = [b'0'; 16];
-    let mut value = value;
-    let mut pos = tmp.len();
-    if value == 0 {
-        pos -= 1;
-        tmp[pos] = b'0';
-    }
-    while value > 0 {
-        pos -= 1;
-        tmp[pos] = b'0' + (value % 8) as u8;
-        value /= 8;
-    }
-    let src = &tmp[pos..];
-    let take = src.len().min(digits);
-    field[..take].copy_from_slice(&src[src.len() - take..]);
-    let end = digits.min(field.len());
-    for byte in &mut field[take..end] {
+    for byte in field.iter_mut().take(digits) {
         *byte = b'0';
     }
     if field.len() > digits {
         field[digits] = 0;
     }
+    // 64-bit values need at most 22 octal digits.
+    let mut tmp = [b'0'; 24];
+    let mut value = value;
+    let mut pos = tmp.len();
+    loop {
+        pos -= 1;
+        tmp[pos] = b'0' + (value % 8) as u8;
+        value /= 8;
+        if value == 0 {
+            break;
+        }
+    }
+    let src = &tmp[pos..];
+    let take = src.len().min(digits);
+    let dest = digits - take;
+    field[dest..dest + take].copy_from_slice(&src[src.len() - take..]);
 }
 
 fn get_octal(field: &[u8]) -> u64 {

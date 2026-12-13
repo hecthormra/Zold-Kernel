@@ -6,6 +6,10 @@ All notable changes to Zold-Kernel are documented here.
 
 ### Added
 
+- Native `ztest` binary and `shell-smoke.sh` steps covering the five
+  regression cases: a 512 MiB `mmap` answered without a panic, 100000
+  open/close cycles, nested `fork`/`wait`, `cat /bin/ksh | true` returning to
+  the prompt, and the USTAR create/list round trip.
 - Native account authentication: `user/src/sha512crypt.rs` is an original
   `no_std`, allocation-free implementation of Ulrich Drepper's SHA-512-crypt
   specification (digests A/B, DP/DS, sequences P/S, rounds loop and the
@@ -86,6 +90,18 @@ All notable changes to Zold-Kernel are documented here.
 
 ### Fixed
 
+- `tar` USTAR numeric fields are zero-padded on the left (the octal size,
+  mode and checksum used to be written left-aligned, so `tar -tf` parsed a
+  15-byte size as ~2 GiB and reported `tar: truncated archive`).
+- The shared open-description and pipe tables now recycle freed slots
+  instead of growing forever, so 100000 open/close cycles no longer exhaust
+  the kernel heap.
+- `mmap` rejects a request larger than the frames available to back it with
+  a clean `ENOMEM` and rolls back any partial mapping, instead of draining
+  the frame allocator after a 512 MiB request.
+- Pipes buffer up to 1 MiB and the kernel heap is 4 MiB, so a producer that
+  outlives its consumer (`cat /bin/ksh | true`) finishes instead of wedging
+  the cooperative loader.
 - `ksh` stack overflow on script `if` blocks: the ~16 KiB-per-level token
   table moved to depth-indexed static storage and multi-component globs
   (`/kports/*/recipe.sh`) now expand component by component — `kpkg list`

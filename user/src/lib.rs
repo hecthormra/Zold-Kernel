@@ -235,6 +235,25 @@ pub fn close(fd: i64) -> i64 {
     unsafe { syscall(SYS_CLOSE, fd as u64, 0, 0, 0, 0, 0) }
 }
 
+/// Map `length` bytes of anonymous, private, read/write memory.
+pub fn mmap(length: u64) -> i64 {
+    unsafe {
+        syscall(
+            SYS_MMAP,
+            0,
+            length,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            (-1i64) as u64,
+            0,
+        )
+    }
+}
+
+pub fn munmap(address: u64, length: u64) -> i64 {
+    unsafe { syscall(SYS_MUNMAP, address, length, 0, 0, 0, 0) }
+}
+
 pub fn read_fd(fd: i64, buffer: &mut [u8]) -> i64 {
     unsafe {
         syscall(

@@ -25,7 +25,7 @@ export RUSTFLAGS="-C panic=abort \
 cargo build --release --manifest-path "$USER_DIR/Cargo.toml" --target "$TARGET"
 
 for prog in hello echo cat ls pwd true false ksh kinit mkdir rm touch grep tar sed test \
-    basename dirname head wc uname stty df uptime ps login; do
+    basename dirname head wc uname stty df uptime ps login ztest; do
     cp "$CARGO_TARGET_DIR/$TARGET/release/$prog" "$IMAGE/bin/$prog"
     # Stripping keeps the archive small while the initramfs is still embedded
     # in the kernel image (the linker ASSERT guards the 0x400000 EFI loader).

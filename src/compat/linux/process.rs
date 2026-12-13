@@ -39,7 +39,14 @@ pub const USER_MMAP_BASE: u64 = 0x0000_0000_0200_0000;
 pub const USER_MMAP_LIMIT: u64 = 0x0000_0000_7000_0000;
 
 const STACK_BOTTOM: u64 = USER_STACK_TOP - USER_STACK_SIZE;
-const PIPE_CAPACITY: usize = 64 * 1024;
+/// Pipes buffer in the kernel heap because producer and consumer never run
+/// concurrently under the current synchronous loader.  The capacity must
+/// therefore exceed the largest producer that a non-reading consumer may
+/// abandon (for example `cat /bin/ksh | true`).
+const PIPE_CAPACITY: usize = 1024 * 1024;
+/// Frames left untouched by `mmap` for page tables, heap growth and the next
+/// process image.
+const MMAP_FRAME_RESERVE: u64 = 256;
 const MAX_FORK_DEPTH: u32 = 8;
 /// Exit code used to hand control back to the loader loop after fork/exec.
 const LOADER_SENTINEL: i32 = -1_000_000_000;
@@ -97,6 +104,10 @@ struct Pipe {
 struct Tables {
     descs: Vec<Desc>,
     pipes: Vec<Pipe>,
+    /// Slots whose last fd was closed.  Reusing them keeps long-lived
+    /// open/close loops from growing the tables without bound.
+    free_descs: Vec<usize>,
+    free_pipes: Vec<usize>,
 }
 
 impl Tables {
@@ -104,6 +115,8 @@ impl Tables {
         let mut tables = Self {
             descs: Vec::new(),
             pipes: Vec::new(),
+            free_descs: Vec::new(),
+            free_pipes: Vec::new(),
         };
         tables.descs.push(Desc {
             kind: DescKind::Stdin,
@@ -132,9 +145,57 @@ impl Tables {
         }
     }
 
+    /// Allocate a description slot, reusing a freed slot when possible.
+    fn alloc_desc(&mut self, desc: Desc) -> usize {
+        if let Some(id) = self.free_descs.pop() {
+            self.descs[id] = desc;
+            id
+        } else {
+            self.descs.push(desc);
+            self.descs.len() - 1
+        }
+    }
+
+    /// Allocate a pipe buffer slot, reusing a freed slot when possible.
+    fn alloc_pipe(&mut self) -> usize {
+        if let Some(pipe) = self.free_pipes.pop() {
+            self.pipes[pipe].buffer.clear();
+            pipe
+        } else {
+            self.pipes.push(Pipe {
+                buffer: VecDeque::new(),
+            });
+            self.pipes.len() - 1
+        }
+    }
+
     fn desc_unref(&mut self, id: usize) {
-        if let Some(desc) = self.descs.get_mut(id) {
-            desc.refs = desc.refs.saturating_sub(1);
+        let Some(desc) = self.descs.get_mut(id) else {
+            return;
+        };
+        if desc.refs == 0 {
+            return;
+        }
+        desc.refs -= 1;
+        if desc.refs > 0 {
+            return;
+        }
+        // Last fd closed: release the slot and any owned heap data.
+        let pipe = match &desc.kind {
+            DescKind::PipeRead(pipe) | DescKind::PipeWrite(pipe) => Some(*pipe),
+            _ => None,
+        };
+        desc.kind = DescKind::Stdin;
+        desc.offset = 0;
+        desc.dir_index = 0;
+        self.free_descs.push(id);
+        if let Some(pipe) = pipe {
+            if !self.pipe_has_readers(pipe) && !self.pipe_has_writers(pipe) {
+                if let Some(slot) = self.pipes.get_mut(pipe) {
+                    slot.buffer = VecDeque::new();
+                }
+                self.free_pipes.push(pipe);
+            }
         }
     }
 
@@ -154,6 +215,8 @@ impl Tables {
 static TABLES: SpinLock<Tables> = SpinLock::new(Tables {
     descs: Vec::new(),
     pipes: Vec::new(),
+    free_descs: Vec::new(),
+    free_pipes: Vec::new(),
 });
 static CURRENT: SpinLock<Option<UserContext>> = SpinLock::new(None);
 static PENDING: SpinLock<Option<Pending>> = SpinLock::new(None);
@@ -1116,15 +1179,20 @@ impl UserContext {
         };
         let id = {
             let mut tables = TABLES.lock();
-            tables.descs.push(Desc {
+            tables.alloc_desc(Desc {
                 kind,
                 refs: 1,
                 offset: 0,
                 dir_index: 0,
-            });
-            tables.descs.len() - 1
+            })
         };
-        Ok(self.alloc_fd(id)?)
+        match self.alloc_fd(id) {
+            Ok(fd) => Ok(fd),
+            Err(error) => {
+                TABLES.lock().desc_unref(id);
+                Err(error)
+            }
+        }
     }
 
     pub fn open(&mut self, path: &str, flags: u64) -> Result<u64, i64> {
@@ -1171,7 +1239,7 @@ impl UserContext {
 
         let id = {
             let mut tables = TABLES.lock();
-            tables.descs.push(Desc {
+            tables.alloc_desc(Desc {
                 kind: DescKind::File {
                     path: resolved,
                     is_dir,
@@ -1179,10 +1247,15 @@ impl UserContext {
                 refs: 1,
                 offset: start_offset,
                 dir_index: 0,
-            });
-            tables.descs.len() - 1
+            })
         };
-        Ok(self.alloc_fd(id)?)
+        match self.alloc_fd(id) {
+            Ok(fd) => Ok(fd),
+            Err(error) => {
+                TABLES.lock().desc_unref(id);
+                Err(error)
+            }
+        }
     }
 
     pub fn has_fd(&self, fd: u64) -> bool {
@@ -1267,28 +1340,30 @@ impl UserContext {
     pub fn pipe(&mut self) -> Result<(u64, u64), i64> {
         let (read_id, write_id) = {
             let mut tables = TABLES.lock();
-            tables.pipes.push(Pipe {
-                buffer: VecDeque::new(),
-            });
-            let pipe = tables.pipes.len() - 1;
-            tables.descs.push(Desc {
+            let pipe = tables.alloc_pipe();
+            let read_id = tables.alloc_desc(Desc {
                 kind: DescKind::PipeRead(pipe),
                 refs: 1,
                 offset: 0,
                 dir_index: 0,
             });
-            let read_id = tables.descs.len() - 1;
-            tables.descs.push(Desc {
+            let write_id = tables.alloc_desc(Desc {
                 kind: DescKind::PipeWrite(pipe),
                 refs: 1,
                 offset: 0,
                 dir_index: 0,
             });
-            let write_id = tables.descs.len() - 1;
             (read_id, write_id)
         };
         let read_fd = self.alloc_fd(read_id)?;
-        let write_fd = self.alloc_fd(write_id)?;
+        let write_fd = match self.alloc_fd(write_id) {
+            Ok(fd) => fd,
+            Err(error) => {
+                let _ = self.close(read_fd);
+                TABLES.lock().desc_unref(write_id);
+                return Err(error);
+            }
+        };
         Ok((read_fd, write_fd))
     }
 
@@ -1735,7 +1810,10 @@ impl UserContext {
         if flags & MAP_ANONYMOUS == 0 || fd != u64::MAX {
             return Err(ENODEV);
         }
-        let size = (length + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        let size = length
+            .checked_add(PAGE_SIZE - 1)
+            .ok_or(ENOMEM)?
+            & !(PAGE_SIZE - 1);
         let base = if flags & MAP_FIXED != 0 {
             if address % PAGE_SIZE != 0 {
                 return Err(EINVAL);
@@ -1748,13 +1826,28 @@ impl UserContext {
         if base < USER_MMAP_BASE || end > USER_MMAP_LIMIT {
             return Err(ENOMEM);
         }
+        let pages = size / PAGE_SIZE;
+        // The cooperative loader backs every mapping with physical frames up
+        // front.  Reject a request that cannot fit instead of draining the
+        // frame allocator and crashing the kernel later.
+        let free = memory::stats()
+            .map(|stats| stats.free_frames as u64)
+            .unwrap_or(0);
+        if pages > free.saturating_sub(MMAP_FRAME_RESERVE) {
+            return Err(ENOMEM);
+        }
         for page in (base..end).step_by(PAGE_SIZE as usize) {
             if paging::translate_user(page).is_some() {
                 return Err(ENOMEM);
             }
         }
         for page in (base..end).step_by(PAGE_SIZE as usize) {
-            self.ensure_page(page, true).map_err(|_| ENOMEM)?;
+            if self.ensure_page(page, true).is_err() {
+                // Roll back everything this call managed to map so a failed
+                // large request leaves no partial mapping or leaked frames.
+                self.release_range(base, end);
+                return Err(ENOMEM);
+            }
         }
         self.mmap_next = end;
         Ok(base)
