@@ -92,7 +92,7 @@ done
 
 # Packages that gained native implementations must build from the real crate,
 # not from the fail-loudly scaffold stub, and the binaries they name must exist.
-for pkg in zold-system-procs zold-system-tty zold-ultils-system zold-shadow; do
+for pkg in zold-system-procs zold-system-tty zold-ultils-system zold-shadow zold-user-permision; do
     if grep -q 'not ported yet' "$ROOT/kports/$pkg/build.sh"; then
         echo "kpkg-test: $pkg is still a scaffold stub" >&2
         exit 1
@@ -110,7 +110,7 @@ for pkg in zold-system-procs zold-system-tty zold-ultils-system zold-shadow; do
         exit 1
     }
 done
-for prog in login ps stty df uptime; do
+for prog in login ps stty df uptime id chmod chown; do
     test -f "$ROOT/user/src/bin/$prog.rs" || {
         echo "kpkg-test: missing native source for $prog" >&2
         exit 1

@@ -4,7 +4,8 @@
 //!
 //! 1. a 512 MiB anonymous `mmap` must be answered without a panic,
 //! 2. 100000 open/close cycles must not leak descriptor slots or heap,
-//! 3. a nested `fork`/`wait` pair must deliver both exit statuses.
+//! 3. a nested `fork`/`wait` pair must deliver both exit statuses,
+//! 4. dropping the effective uid must enforce file permissions.
 //!
 //! The prompt-returning pipeline case and the USTAR round trip live in
 //! `scripts/shell-smoke.sh`, where a real shell and applet set is available.
@@ -127,12 +128,63 @@ fn test_double_fork_wait() {
     pass("double-fork-wait");
 }
 
+/// Case 4: credentials are enforced.  As root, create a mode-0600 file;
+/// after dropping the effective uid the same file must refuse reads and
+/// mode changes, and after regaining root it must open again.
+fn test_credentials() {
+    const EACCES: i64 = -13;
+    const EPERM: i64 = -1;
+
+    let mut dir_buf = [0u8; 128];
+    let dir = cpath("/tmp", &mut dir_buf);
+    let _ = mkdir(dir, 0o755);
+
+    let mut path_buf = [0u8; 128];
+    let path = cpath("/tmp/zcred.txt", &mut path_buf);
+    let fd = open_write(path, false);
+    if fd < 0 {
+        fail("credentials", "could not create the probe file as root");
+    }
+    write_all(fd as i32, b"secret\n");
+    close(fd);
+    if chmod(path, 0o600) < 0 {
+        fail("credentials", "root could not chmod the probe file");
+    }
+
+    if setresuid(1000, 1000, 0) != 0 || geteuid() != 1000 {
+        fail("credentials", "setresuid did not drop the effective uid");
+    }
+    let denied = open_read(path);
+    if denied >= 0 {
+        close(denied);
+        fail("credentials", "mode-0600 root file opened as uid 1000");
+    }
+    if denied != EACCES {
+        fail("credentials", "denied read was not EACCES");
+    }
+    if chmod(path, 0o644) != EPERM {
+        fail("credentials", "chmod by a non-owner was not EPERM");
+    }
+
+    if setresuid(-1, 0, -1) != 0 || geteuid() != 0 {
+        fail("credentials", "saved root uid could not be restored");
+    }
+    let allowed = open_read(path);
+    if allowed < 0 {
+        fail("credentials", "root could not reopen the probe file");
+    }
+    close(allowed);
+    let _ = unlink(path);
+    pass("credentials (uid/gid enforcement)");
+}
+
 #[no_mangle]
 pub extern "C" fn _start_rust(_argc: u64, _argv: *const *const u8) -> ! {
     print("ztest: five-case kernel regression suite\n");
     test_mmap_512mib();
     test_open_close_cycles();
     test_double_fork_wait();
+    test_credentials();
     print("ztest: all native cases passed\n");
     exit(0)
 }

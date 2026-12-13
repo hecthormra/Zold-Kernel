@@ -21,13 +21,26 @@ below are ordered so that each one builds on a tested foundation.
 - [x] Serial/VGA shell
 - [x] Unit, boot and shell smoke tests
 
-## 0.2.0 — Real memory protection
+## 0.2.0 — Real memory protection (done)
 
-- [ ] Split kernel text/rodata/data/bss into separate W^X mappings
-- [ ] Remove the 2 MiB huge-page direct map in favour of on-demand 4 KiB pages
-- [ ] Guard page below each kernel stack
-- [ ] Handle and report page faults without halting where recovery is possible
-- [ ] Add an `alloc::alloc` error hook that reports OOM instead of aborting
+- [x] Split kernel text/rodata/data/bss into separate W^X mappings
+      (`memory::protect_kernel_image`: text RX, rodata R, data/bss RW+NX,
+      with unmapped guard pages between sections and after `.bss`)
+- [x] Remove the 2 MiB huge-page direct map in favour of on-demand 4 KiB pages
+      (`paging::demote_huge_direct_map` splits all 2048 entries into 4 KiB
+      tables after the heap is up; pages unmapped later are re-mapped on
+      demand by the fault handler)
+- [x] Guard page below each kernel stack (boot stack, TSS RSP0 and IST1
+      stacks, bootstrap-process stack; registered in `paging` and reported
+      by name on overflow)
+- [x] Handle and report page faults without halting where recovery is possible
+      (ring-0 not-present direct-map faults are demand-mapped and resumed;
+      guard-page hits and protection faults are reported and halt, ring-3
+      faults still terminate only the program)
+- [x] Add an `alloc::alloc` error hook that reports OOM instead of aborting
+      (the `GlobalAlloc` failure path counts the event in the heap stats
+      and writes an `[oom]` report with the failed layout to the serial
+      console before the default alloc-error panic stops the kernel)
 
 ## 0.3.0 — Timers, scheduling and SMP groundwork
 
@@ -79,8 +92,14 @@ below are ordered so that each one builds on a tested foundation.
 - [x] Process creation (`fork`/`execve`/`wait4`) in the compat layer
 - [x] Pipes and `poll` (signals still future work)
 - [x] Native `ksh` shell + coreutils subset (echo/cat/ls/pwd/true/false/mkdir/rm/touch)
-- [x] Native `login` with SHA-512-crypt `/etc/shadow` verification (account
-      authentication; credential switching still awaits the uid/gid model)
+- [x] Native `login` with SHA-512-crypt `/etc/shadow` verification; on success
+      it drops privileges with `setgroups`/`setgid`/`setuid` (ids, home and
+      shell from `/etc/passwd`) before execing the user's shell
+- [x] Kernel uid/gid model in the compat layer: real/effective/saved ids,
+      supplementary groups, `setuid`/`setgid`/`setre*`/`setres*`/`chown`
+      family, per-file owners in UFS2 and permission checks on open/create/
+      mkdir/unlink/chmod/chdir/exec; native `id`/`chmod`/`chown` applets
+      (`zold-user-permision`)
 - [x] Shell-script package manager `kpkg` + `kpkg-deps` and the full `kports/` recipe set
 - [x] Independent `zold-loader` bootloader (alternative to the GRUB ISO)
 - [x] Independent `zold-loader-efi` UEFI bootloader + BIOS/UEFI hybrid ISO

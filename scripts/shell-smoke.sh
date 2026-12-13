@@ -144,6 +144,7 @@ if grep -q "zold-shell-marker" "$LOG" \
     && grep -q "ztest: all native cases passed" "$LOG" \
     && grep -q "ztest: PASS open-close-100k" "$LOG" \
     && grep -q "ztest: PASS double-fork-wait" "$LOG" \
+    && grep -q "ztest: PASS credentials" "$LOG" \
     && grep -q "from-ksh" "$LOG" \
     && grep -q "pipe-works" "$LOG" \
     && grep -q "pipeline-returned" "$LOG" \

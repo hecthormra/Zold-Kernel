@@ -6,6 +6,15 @@ All notable changes to Zold-Kernel are documented here.
 
 ### Added
 
+- Kernel uid/gid model in the compatibility layer: per-process real,
+  effective and saved ids plus supplementary groups, the
+  `setuid`/`setgid`/`setre*`/`setres*`/`getgroups`/`setgroups` and
+  `chown`/`fchown`/`lchown` calls, per-file owners stored in UFS2 inodes,
+  and permission checks on open/create/mkdir/unlink/chmod/chown/chdir/exec.
+  The native `login` now drops privileges to the authenticated account
+  (ids/home/shell from `/etc/passwd`) before execing its shell, and the
+  `id`/`chmod`/`chown` applets make `zold-user-permision` a real build.
+  `ztest` covers the enforcement (`credentials` case).
 - Native `ztest` binary and `shell-smoke.sh` steps covering the five
   regression cases: a 512 MiB `mmap` answered without a panic, 100000
   open/close cycles, nested `fork`/`wait`, `cat /bin/ksh | true` returning to

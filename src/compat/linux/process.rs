@@ -48,6 +48,11 @@ const PIPE_CAPACITY: usize = 1024 * 1024;
 /// process image.
 const MMAP_FRAME_RESERVE: u64 = 256;
 const MAX_FORK_DEPTH: u32 = 8;
+/// File-access bitmask used by the credential checks (matches the low
+/// permission bits of a mode: read/write/execute).
+pub const PERM_EXEC: u32 = 1;
+pub const PERM_WRITE: u32 = 2;
+pub const PERM_READ: u32 = 4;
 /// Exit code used to hand control back to the loader loop after fork/exec.
 const LOADER_SENTINEL: i32 = -1_000_000_000;
 
@@ -430,6 +435,16 @@ pub struct UserContext {
     pub fs_base: u64,
     pub pid: u64,
     pub ppid: u64,
+    /// Real/effective/saved user and group ids.  A fresh top-level program
+    /// starts as root; `login` drops privileges with `setgid`/`setuid`.
+    pub ruid: u32,
+    pub euid: u32,
+    pub suid: u32,
+    pub rgid: u32,
+    pub egid: u32,
+    pub sgid: u32,
+    /// Supplementary groups (without the effective gid, which is separate).
+    pub groups: Vec<u32>,
     pending_wait: Option<(u64, i32)>,
 }
 
@@ -693,6 +708,12 @@ pub fn with_context<R>(f: impl FnOnce(&mut UserContext) -> R) -> Result<R, i64> 
 pub fn validate_exec(path: &str) -> Result<(), i64> {
     let resolved = with_context(|context| context.resolve(path))?;
     let (data, _mode) = root::find(resolved.as_str()).ok_or(ENOENT)?;
+    // Executing requires search permission on the image itself; root still
+    // needs at least one execute bit (matching `check_access` semantics).
+    with_context(|context| {
+        let meta = root::lookup(resolved.as_str()).ok_or(ENOENT)?;
+        context.check_access(meta.mode, meta.uid, meta.gid, PERM_EXEC)
+    })??;
     elf::parse(&data).map(|_| ()).map_err(|_| ENOEXEC)
 }
 
@@ -713,7 +734,225 @@ impl UserContext {
             fs_base: 0,
             pid,
             ppid,
+            ruid: 0,
+            euid: 0,
+            suid: 0,
+            rgid: 0,
+            egid: 0,
+            sgid: 0,
+            groups: Vec::new(),
             pending_wait: None,
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Credentials and permission checks
+    // ------------------------------------------------------------------
+
+    pub fn privileged(&self) -> bool {
+        self.euid == 0
+    }
+
+    /// The `ruid`/`euid`/`rgid`/`egid` tuple reported by the `get*id` calls.
+    pub fn ids(&self) -> (u32, u32, u32, u32) {
+        (self.ruid, self.euid, self.rgid, self.egid)
+    }
+
+    pub fn supplementary_groups(&self) -> &[u32] {
+        &self.groups
+    }
+
+    /// Granted permission bits for `want` (R_OK/W_OK/X_OK style bitmask).
+    /// Root may read and write anything and may execute only when some
+    /// execute bit is set; everyone else is matched against the owner,
+    /// group (effective or supplementary) or other class.
+    pub fn check_access(
+        &self,
+        mode: u16,
+        owner_uid: u32,
+        owner_gid: u32,
+        want: u32,
+    ) -> Result<(), i64> {
+        if want == 0 {
+            return Ok(());
+        }
+        if self.privileged() {
+            if want & PERM_EXEC != 0 && mode & 0o111 == 0 {
+                return Err(EACCES);
+            }
+            return Ok(());
+        }
+        let shift = if self.euid == owner_uid {
+            6
+        } else if self.egid == owner_gid || self.groups.iter().any(|g| *g == owner_gid) {
+            3
+        } else {
+            0
+        };
+        let bits = u32::from((mode >> shift) & 0o7);
+        if bits & want == want {
+            Ok(())
+        } else {
+            Err(EACCES)
+        }
+    }
+
+    /// `setgid`-style privilege test for group changes.
+    fn group_privileged(&self) -> bool {
+        self.egid == 0
+    }
+
+    pub fn setuid(&mut self, uid: u32) -> Result<(), i64> {
+        if uid == u32::MAX {
+            return Err(EINVAL);
+        }
+        if self.privileged() {
+            self.ruid = uid;
+            self.euid = uid;
+            self.suid = uid;
+            Ok(())
+        } else if uid == self.ruid || uid == self.suid {
+            self.euid = uid;
+            Ok(())
+        } else {
+            Err(EPERM)
+        }
+    }
+
+    pub fn setgid(&mut self, gid: u32) -> Result<(), i64> {
+        if gid == u32::MAX {
+            return Err(EINVAL);
+        }
+        if self.group_privileged() {
+            self.rgid = gid;
+            self.egid = gid;
+            self.sgid = gid;
+            Ok(())
+        } else if gid == self.rgid || gid == self.sgid {
+            self.egid = gid;
+            Ok(())
+        } else {
+            Err(EPERM)
+        }
+    }
+
+    /// `setreuid(ruid, euid)` with `-1` meaning "leave unchanged".
+    pub fn setreuid(&mut self, ruid: i64, euid: i64) -> Result<(), i64> {
+        let new_ruid = if ruid < 0 { self.ruid } else { ruid as u32 };
+        let new_euid = if euid < 0 { self.euid } else { euid as u32 };
+        let allowed = self.privileged()
+            || new_ruid == self.ruid
+            || new_ruid == self.suid
+            || new_euid == self.ruid
+            || new_euid == self.suid;
+        if !allowed {
+            return Err(EPERM);
+        }
+        self.ruid = new_ruid;
+        self.euid = new_euid;
+        if ruid >= 0 || (euid >= 0 && euid as u32 != self.ruid) {
+            self.suid = new_euid;
+        }
+        Ok(())
+    }
+
+    pub fn setregid(&mut self, rgid: i64, egid: i64) -> Result<(), i64> {
+        let new_rgid = if rgid < 0 { self.rgid } else { rgid as u32 };
+        let new_egid = if egid < 0 { self.egid } else { egid as u32 };
+        let allowed = self.group_privileged()
+            || new_rgid == self.rgid
+            || new_rgid == self.sgid
+            || new_egid == self.rgid
+            || new_egid == self.sgid;
+        if !allowed {
+            return Err(EPERM);
+        }
+        self.rgid = new_rgid;
+        self.egid = new_egid;
+        if rgid >= 0 || (egid >= 0 && egid as u32 != self.rgid) {
+            self.sgid = new_egid;
+        }
+        Ok(())
+    }
+
+    /// `setresuid(ruid, euid, suid)` with `-1` meaning "leave unchanged".
+    /// An unprivileged caller may only pick ids it already holds.
+    pub fn setresuid(&mut self, ruid: i64, euid: i64, suid: i64) -> Result<(), i64> {
+        let pick = |value: i64, current: u32| if value < 0 { current } else { value as u32 };
+        let new_ruid = pick(ruid, self.ruid);
+        let new_euid = pick(euid, self.euid);
+        let mut new_suid = pick(suid, self.suid);
+        let mine = |value: u32| value == self.ruid || value == self.euid || value == self.suid;
+        let allowed = self.privileged()
+            || ((ruid < 0 || mine(new_ruid))
+                && (euid < 0 || mine(new_euid))
+                && (suid < 0 || mine(new_suid)));
+        if !allowed {
+            return Err(EPERM);
+        }
+        if suid < 0 && (ruid >= 0 || (euid >= 0 && new_euid != self.ruid)) {
+            new_suid = new_euid;
+        }
+        self.ruid = new_ruid;
+        self.euid = new_euid;
+        self.suid = new_suid;
+        Ok(())
+    }
+
+    pub fn setresgid(&mut self, rgid: i64, egid: i64, sgid: i64) -> Result<(), i64> {
+        let pick = |value: i64, current: u32| if value < 0 { current } else { value as u32 };
+        let new_rgid = pick(rgid, self.rgid);
+        let new_egid = pick(egid, self.egid);
+        let mut new_sgid = pick(sgid, self.sgid);
+        let mine = |value: u32| value == self.rgid || value == self.egid || value == self.sgid;
+        let allowed = self.group_privileged()
+            || ((rgid < 0 || mine(new_rgid))
+                && (egid < 0 || mine(new_egid))
+                && (sgid < 0 || mine(new_sgid)));
+        if !allowed {
+            return Err(EPERM);
+        }
+        if sgid < 0 && (rgid >= 0 || (egid >= 0 && new_egid != self.rgid)) {
+            new_sgid = new_egid;
+        }
+        self.rgid = new_rgid;
+        self.egid = new_egid;
+        self.sgid = new_sgid;
+        Ok(())
+    }
+
+    pub fn setgroups(&mut self, groups: &[u32]) -> Result<(), i64> {
+        if !self.privileged() {
+            return Err(EPERM);
+        }
+        if groups.len() > 32 {
+            return Err(EINVAL);
+        }
+        self.groups.clear();
+        self.groups.extend_from_slice(groups);
+        Ok(())
+    }
+
+    /// Parent directory of an initramfs-relative resolved path (`""` = root).
+    fn parent_path(resolved: &str) -> String {
+        match resolved.rfind('/') {
+            Some(index) => String::from(&resolved[..index]),
+            None => String::new(),
+        }
+    }
+
+    /// Require `want` permission on `resolved` itself.
+    fn require_path_access(&self, resolved: &str, want: u32) -> Result<(), i64> {
+        let meta = root::lookup(resolved).ok_or(ENOENT)?;
+        self.check_access(meta.mode, meta.uid, meta.gid, want)
+    }
+
+    /// Require `want` permission on the parent directory of `resolved`.
+    fn require_parent_access(&self, resolved: &str, want: u32) -> Result<(), i64> {
+        let parent = Self::parent_path(resolved);
+        match root::lookup(parent.as_str()) {
+            Some(meta) => self.check_access(meta.mode, meta.uid, meta.gid, want),
+            None => Err(ENOENT),
         }
     }
 
@@ -784,6 +1023,9 @@ impl UserContext {
         }
         if !self.is_dir_init(resolved.as_str()) {
             return Err(ENOENT);
+        }
+        if let Some(meta) = root::lookup(resolved.as_str()) {
+            self.check_access(meta.mode, meta.uid, meta.gid, PERM_EXEC)?;
         }
         self.cwd = self.user_absolute(resolved.as_str());
         Ok(())
@@ -1017,6 +1259,13 @@ impl UserContext {
             fs_base: self.fs_base,
             pid: child_pid,
             ppid: self.pid,
+            ruid: self.ruid,
+            euid: self.euid,
+            suid: self.suid,
+            rgid: self.rgid,
+            egid: self.egid,
+            sgid: self.sgid,
+            groups: self.groups.clone(),
             pending_wait: None,
         })
     }
@@ -1210,7 +1459,9 @@ impl UserContext {
             if !root::is_mounted() {
                 return Err(EROFS);
             }
-            root::create(resolved.as_str(), 0o644).map_err(map_ufs_error)?;
+            self.require_parent_access(resolved.as_str(), PERM_WRITE | PERM_EXEC)?;
+            root::create_owned(resolved.as_str(), 0o644, self.euid, self.egid)
+                .map_err(map_ufs_error)?;
             meta = root::lookup(resolved.as_str());
         } else if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
             return Err(EEXIST);
@@ -1226,6 +1477,20 @@ impl UserContext {
         if writable && is_dir {
             return Err(EISDIR);
         }
+        // Permission check before any truncation: read for O_RDONLY/O_RDWR
+        // and directory listing, write for O_WRONLY/O_RDWR/O_TRUNC/O_APPEND.
+        let accmode = flags & 0o3;
+        let mut want = 0u32;
+        if accmode == O_RDONLY || accmode == O_RDWR {
+            want |= PERM_READ;
+        }
+        if accmode == O_WRONLY || accmode == O_RDWR || flags & (O_TRUNC | O_APPEND) != 0 {
+            want |= PERM_WRITE;
+        }
+        if is_dir {
+            want |= PERM_READ;
+        }
+        self.check_access(meta.mode, meta.uid, meta.gid, want)?;
         if writable && flags & O_TRUNC != 0 {
             root::truncate(resolved.as_str()).map_err(map_ufs_error)?;
         }
@@ -1550,20 +1815,27 @@ impl UserContext {
         fill_stat(stat, resolved.as_str())
     }
 
-    pub fn access_path(&mut self, path: &str) -> Result<(), i64> {
+    pub fn access_path(&mut self, path: &str, mode: u32) -> Result<(), i64> {
         let resolved = self.resolve(path);
-        if root::lookup(resolved.as_str()).is_some()
-            || proc_resolve(resolved.as_str(), self.pid).is_some()
-        {
-            Ok(())
-        } else {
-            Err(ENOENT)
+        if proc_resolve(resolved.as_str(), self.pid).is_some() {
+            if mode == 0 {
+                return Ok(());
+            }
+            return self.check_access(0o444, 0, 0, mode);
         }
+        let meta = root::lookup(resolved.as_str()).ok_or(ENOENT)?;
+        self.check_access(meta.mode, meta.uid, meta.gid, mode)
     }
 
     /// `chmod(2)` on a path: permission bits only, through the UFS2 root.
+    /// Only the owner (or root) may change a file's mode.
     pub fn chmod_path(&mut self, path: &str, mode: u32) -> Result<(), i64> {
         let resolved = self.resolve(path);
+        if let Some(meta) = root::lookup(resolved.as_str()) {
+            if !self.privileged() && self.euid != meta.uid {
+                return Err(EPERM);
+            }
+        }
         root::set_mode(resolved.as_str(), (mode & 0o7777) as u16).map_err(map_ufs_error)
     }
 
@@ -1576,10 +1848,52 @@ impl UserContext {
         };
         match kind {
             DescKind::File { path, .. } => {
+                if let Some(meta) = root::lookup(path.as_str()) {
+                    if !self.privileged() && self.euid != meta.uid {
+                        return Err(EPERM);
+                    }
+                }
                 root::set_mode(path.as_str(), (mode & 0o7777) as u16).map_err(map_ufs_error)
             }
             _ => Err(EINVAL),
         }
+    }
+
+    /// `chown(2)`: root may set any owner; the owner may change the group to
+    /// a group it belongs to and may not change the user.
+    pub fn chown_path(&mut self, path: &str, uid: i64, gid: i64) -> Result<(), i64> {
+        let resolved = self.resolve(path);
+        self.apply_chown(resolved.as_str(), uid, gid)
+    }
+
+    pub fn fchown(&mut self, fd: u64, uid: i64, gid: i64) -> Result<(), i64> {
+        let id = self.fd_desc(fd)?;
+        let path = {
+            let tables = TABLES.lock();
+            match &tables.descs[id].kind {
+                DescKind::File { path, .. } => path.clone(),
+                _ => return Err(EINVAL),
+            }
+        };
+        self.apply_chown(path.as_str(), uid, gid)
+    }
+
+    fn apply_chown(&mut self, resolved: &str, uid: i64, gid: i64) -> Result<(), i64> {
+        let meta = root::lookup(resolved).ok_or(ENOENT)?;
+        if !self.privileged() {
+            if self.euid != meta.uid {
+                return Err(EPERM);
+            }
+            if uid >= 0 && uid as u32 != self.euid {
+                return Err(EPERM);
+            }
+            if gid >= 0 && gid as u32 != self.egid && !self.groups.iter().any(|g| *g == gid as u32) {
+                return Err(EPERM);
+            }
+        }
+        let new_uid = if uid < 0 { None } else { Some(uid as u32) };
+        let new_gid = if gid < 0 { None } else { Some(gid as u32) };
+        root::set_owner(resolved, new_uid, new_gid).map_err(map_ufs_error)
     }
 
     /// `statfs(2)` on a path, serialized into the x86_64 `struct statfs`
@@ -1613,16 +1927,33 @@ impl UserContext {
 
     pub fn mkdir_path(&mut self, path: &str, mode: u32) -> Result<(), i64> {
         let resolved = self.resolve(path);
-        root::mkdir(resolved.as_str(), (mode & 0o7777) as u16).map_err(map_ufs_error)
+        self.require_parent_access(resolved.as_str(), PERM_WRITE | PERM_EXEC)?;
+        root::mkdir_owned(resolved.as_str(), (mode & 0o7777) as u16, self.euid, self.egid)
+            .map_err(map_ufs_error)
     }
 
     pub fn unlink_path(&mut self, path: &str, flags: u64) -> Result<(), i64> {
         let resolved = self.resolve(path);
+        let target = root::lookup(resolved.as_str());
         if flags & AT_REMOVEDIR != 0 {
-            match root::lookup(resolved.as_str()) {
+            match &target {
                 Some(meta) if meta.is_dir() => {}
                 Some(_) => return Err(ENOTDIR),
                 None => return Err(ENOENT),
+            }
+        }
+        let target = target.ok_or(ENOENT)?;
+        self.require_parent_access(resolved.as_str(), PERM_WRITE | PERM_EXEC)?;
+        // Sticky directory: only the file owner, the directory owner or root
+        // may remove an entry.
+        let parent = Self::parent_path(resolved.as_str());
+        if let Some(parent_meta) = root::lookup(parent.as_str()) {
+            if parent_meta.mode & 0o1000 != 0
+                && !self.privileged()
+                && self.euid != target.uid
+                && self.euid != parent_meta.uid
+            {
+                return Err(EPERM);
             }
         }
         root::unlink(resolved.as_str()).map_err(map_ufs_error)
@@ -1941,6 +2272,8 @@ fn fill_stat(stat: &mut Stat, path: &str) -> Result<(), i64> {
     *stat = Stat::empty();
     stat.st_nlink = meta.nlink.max(1) as u64;
     stat.st_mode = u32::from(meta.mode & 0o177777);
+    stat.st_uid = meta.uid;
+    stat.st_gid = meta.gid;
     stat.st_size = meta.size as i64;
     stat.st_blocks = meta.blocks as i64;
     stat.st_blksize = 4096;
@@ -1978,6 +2311,13 @@ mod tests {
             fs_base: 0,
             pid: 1,
             ppid: 0,
+            ruid: 0,
+            euid: 0,
+            suid: 0,
+            rgid: 0,
+            egid: 0,
+            sgid: 0,
+            groups: Vec::new(),
             pending_wait: None,
         };
         let _ = &mut context;

@@ -99,6 +99,8 @@ fn fallback_meta(path: &str) -> Option<Meta> {
             ino: 0,
             mode: ufs2::IFDIR | 0o755,
             nlink: 2,
+            uid: 0,
+            gid: 0,
             size: 0,
             blocks: 0,
         });
@@ -108,6 +110,8 @@ fn fallback_meta(path: &str) -> Option<Meta> {
             ino: 0,
             mode: ufs2::IFREG | (mode & 0o7777) as u16,
             nlink: 1,
+            uid: 0,
+            gid: 0,
             size: data.len() as u64,
             blocks: data.len().div_ceil(512) as u64,
         });
@@ -117,6 +121,8 @@ fn fallback_meta(path: &str) -> Option<Meta> {
             ino: 0,
             mode: ufs2::IFDIR | 0o755,
             nlink: 2,
+            uid: 0,
+            gid: 0,
             size: 0,
             blocks: 0,
         });
@@ -195,6 +201,21 @@ pub fn truncate(path: &str) -> Result<(), UfsError> {
 /// Replace the permission bits of `path` (the filesystem side of `chmod`).
 pub fn set_mode(path: &str, mode: u16) -> Result<(), UfsError> {
     with_fs(|fs| fs.set_mode(path, mode)).unwrap_or(Err(UfsError::ReadOnly))
+}
+
+/// Create a file owned by the caller's effective uid/gid.
+pub fn create_owned(path: &str, mode: u16, uid: u32, gid: u32) -> Result<(), UfsError> {
+    with_fs(|fs| fs.create_owned(path, mode, uid, gid)).unwrap_or(Err(UfsError::ReadOnly))
+}
+
+/// Create a directory owned by the caller's effective uid/gid.
+pub fn mkdir_owned(path: &str, mode: u16, uid: u32, gid: u32) -> Result<(), UfsError> {
+    with_fs(|fs| fs.mkdir_owned(path, mode, uid, gid)).unwrap_or(Err(UfsError::ReadOnly))
+}
+
+/// Replace the owner of `path` (the filesystem side of `chown`).
+pub fn set_owner(path: &str, uid: Option<u32>, gid: Option<u32>) -> Result<(), UfsError> {
+    with_fs(|fs| fs.set_owner(path, uid, gid)).unwrap_or(Err(UfsError::ReadOnly))
 }
 
 pub fn mkdir_p(path: &str, mode: u16) -> Result<(), UfsError> {

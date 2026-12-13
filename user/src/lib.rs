@@ -39,8 +39,19 @@ pub const SYS_STATFS: u64 = 137;
 pub const SYS_FSTATFS: u64 = 138;
 pub const SYS_GETUID: u64 = 102;
 pub const SYS_GETGID: u64 = 104;
+pub const SYS_SETUID: u64 = 105;
+pub const SYS_SETGID: u64 = 106;
 pub const SYS_GETEUID: u64 = 107;
 pub const SYS_GETEGID: u64 = 108;
+pub const SYS_SETREUID: u64 = 113;
+pub const SYS_SETREGID: u64 = 114;
+pub const SYS_GETGROUPS: u64 = 115;
+pub const SYS_SETGROUPS: u64 = 116;
+pub const SYS_SETRESUID: u64 = 117;
+pub const SYS_SETRESGID: u64 = 119;
+pub const SYS_CHOWN: u64 = 92;
+pub const SYS_FCHOWN: u64 = 93;
+pub const SYS_LCHOWN: u64 = 94;
 pub const SYS_GETCWD: u64 = 79;
 pub const SYS_CHDIR: u64 = 80;
 pub const SYS_CHROOT: u64 = 161;
@@ -482,6 +493,79 @@ pub fn geteuid() -> u32 {
 pub fn getegid() -> u32 {
     // SAFETY: no pointers are involved.
     unsafe { syscall(SYS_GETEGID, 0, 0, 0, 0, 0, 0) as u32 }
+}
+
+/// Set the (real/effective/saved) user id.  Returns 0 or a negative errno.
+pub fn setuid(uid: u32) -> i64 {
+    unsafe { syscall(SYS_SETUID, uid as u64, 0, 0, 0, 0, 0) }
+}
+
+pub fn setgid(gid: u32) -> i64 {
+    unsafe { syscall(SYS_SETGID, gid as u64, 0, 0, 0, 0, 0) }
+}
+
+/// `-1` leaves that id unchanged.
+pub fn setreuid(ruid: i64, euid: i64) -> i64 {
+    unsafe { syscall(SYS_SETREUID, ruid as u64, euid as u64, 0, 0, 0, 0) }
+}
+
+pub fn setregid(rgid: i64, egid: i64) -> i64 {
+    unsafe { syscall(SYS_SETREGID, rgid as u64, egid as u64, 0, 0, 0, 0) }
+}
+
+pub fn setresuid(ruid: i64, euid: i64, suid: i64) -> i64 {
+    unsafe { syscall(SYS_SETRESUID, ruid as u64, euid as u64, suid as u64, 0, 0, 0) }
+}
+
+pub fn setresgid(rgid: i64, egid: i64, sgid: i64) -> i64 {
+    unsafe { syscall(SYS_SETRESGID, rgid as u64, egid as u64, sgid as u64, 0, 0, 0) }
+}
+
+/// Fill `groups` with the supplementary group list; returns the count or a
+/// negative errno.  Passing an empty slice with a null-equivalent size query
+/// is done by the kernel when `list` would be null; here an empty buffer
+/// returns the required count via `getgroups(0, NULL)` semantics only when
+/// `groups` is empty.
+pub fn getgroups(groups: &mut [u32]) -> i64 {
+    unsafe {
+        syscall(
+            SYS_GETGROUPS,
+            groups.len() as u64,
+            groups.as_mut_ptr() as u64,
+            0,
+            0,
+            0,
+            0,
+        )
+    }
+}
+
+pub fn setgroups(groups: &[u32]) -> i64 {
+    unsafe {
+        syscall(
+            SYS_SETGROUPS,
+            groups.len() as u64,
+            groups.as_ptr() as u64,
+            0,
+            0,
+            0,
+            0,
+        )
+    }
+}
+
+/// Change ownership; `-1` leaves that field unchanged.  `path` must be
+/// NUL-terminated.
+pub fn chown(path: &[u8], uid: i64, gid: i64) -> i64 {
+    unsafe { syscall(SYS_CHOWN, path.as_ptr() as u64, uid as u64, gid as u64, 0, 0, 0) }
+}
+
+pub fn lchown(path: &[u8], uid: i64, gid: i64) -> i64 {
+    unsafe { syscall(SYS_LCHOWN, path.as_ptr() as u64, uid as u64, gid as u64, 0, 0, 0) }
+}
+
+pub fn fchown(fd: i64, uid: i64, gid: i64) -> i64 {
+    unsafe { syscall(SYS_FCHOWN, fd as u64, uid as u64, gid as u64, 0, 0, 0) }
 }
 
 pub fn lseek(fd: i64, offset: i64, whence: u64) -> i64 {

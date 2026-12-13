@@ -96,6 +96,8 @@ pub struct Meta {
     pub ino: u64,
     pub mode: u16,
     pub nlink: u16,
+    pub uid: u32,
+    pub gid: u32,
     pub size: u64,
     pub blocks: u64,
 }
@@ -124,6 +126,8 @@ struct Inode {
     ino: u64,
     mode: u16,
     nlink: u16,
+    uid: u32,
+    gid: u32,
     size: u64,
     blocks: u64,
     db: [u64; NDADDR],
@@ -136,6 +140,8 @@ impl Inode {
             ino,
             mode: 0,
             nlink: 0,
+            uid: 0,
+            gid: 0,
             size: 0,
             blocks: 0,
             db: [0; NDADDR],
@@ -526,6 +532,8 @@ impl<'a> Ufs<'a> {
         let mut inode = Inode::empty(ino);
         inode.mode = self.rd16(offset);
         inode.nlink = self.rd16(offset + 2);
+        inode.uid = self.rd32(offset + 4);
+        inode.gid = self.rd32(offset + 8);
         inode.size = self.rd64(offset + 16);
         inode.blocks = self.rd64(offset + 24);
         for slot in 0..NDADDR {
@@ -541,8 +549,8 @@ impl<'a> Ufs<'a> {
         let offset = self.inode_offset(inode.ino);
         self.wr16(offset, inode.mode);
         self.wr16(offset + 2, inode.nlink);
-        self.wr32(offset + 4, 0); // uid
-        self.wr32(offset + 8, 0); // gid
+        self.wr32(offset + 4, inode.uid);
+        self.wr32(offset + 8, inode.gid);
         self.wr32(offset + 12, BLOCK_SIZE as u32);
         self.wr64(offset + 16, inode.size);
         self.wr64(offset + 24, inode.blocks);
@@ -1000,6 +1008,8 @@ impl<'a> Ufs<'a> {
             ino: inode.ino,
             mode: inode.mode,
             nlink: inode.nlink,
+            uid: inode.uid,
+            gid: inode.gid,
             size: inode.size,
             blocks: inode.blocks,
         })
@@ -1024,6 +1034,17 @@ impl<'a> Ufs<'a> {
     }
 
     pub fn create(&mut self, path: &str, mode: u16) -> Result<(), UfsError> {
+        self.create_owned(path, mode, 0, 0)
+    }
+
+    /// Create a regular file owned by `uid`/`gid` (the creator's credentials).
+    pub fn create_owned(
+        &mut self,
+        path: &str,
+        mode: u16,
+        uid: u32,
+        gid: u32,
+    ) -> Result<(), UfsError> {
         if self.lookup(path).is_ok() {
             return Err(UfsError::Exists);
         }
@@ -1032,6 +1053,8 @@ impl<'a> Ufs<'a> {
         let mut inode = Inode::empty(ino);
         inode.mode = IFREG | (mode & 0o7777);
         inode.nlink = 1;
+        inode.uid = uid;
+        inode.gid = gid;
         self.write_inode(&inode);
         self.dir_add(parent, &name, ino, DT_REG)?;
         self.sync_totals();
@@ -1039,6 +1062,17 @@ impl<'a> Ufs<'a> {
     }
 
     pub fn mkdir(&mut self, path: &str, mode: u16) -> Result<(), UfsError> {
+        self.mkdir_owned(path, mode, 0, 0)
+    }
+
+    /// Create a directory owned by `uid`/`gid`.
+    pub fn mkdir_owned(
+        &mut self,
+        path: &str,
+        mode: u16,
+        uid: u32,
+        gid: u32,
+    ) -> Result<(), UfsError> {
         if self.lookup(path).is_ok() {
             return Err(UfsError::Exists);
         }
@@ -1050,6 +1084,8 @@ impl<'a> Ufs<'a> {
         let mut inode = Inode::empty(ino);
         inode.mode = IFDIR | (mode & 0o7777);
         inode.nlink = 2;
+        inode.uid = uid;
+        inode.gid = gid;
         inode.size = DIRBLKSIZ as u64;
         inode.db[0] = block;
         inode.blocks = FRAGS_PER_BLOCK as u64 * (BLOCK_SIZE as u64 / 512);
@@ -1109,6 +1145,24 @@ impl<'a> Ufs<'a> {
     pub fn set_mode(&mut self, path: &str, mode: u16) -> Result<(), UfsError> {
         let mut inode = self.lookup(path)?;
         inode.mode = (inode.mode & !0o7777) | (mode & 0o7777);
+        self.write_inode(&inode);
+        Ok(())
+    }
+
+    /// Replace the owner of `path`; `None` leaves that field unchanged.
+    pub fn set_owner(
+        &mut self,
+        path: &str,
+        uid: Option<u32>,
+        gid: Option<u32>,
+    ) -> Result<(), UfsError> {
+        let mut inode = self.lookup(path)?;
+        if let Some(uid) = uid {
+            inode.uid = uid;
+        }
+        if let Some(gid) = gid {
+            inode.gid = gid;
+        }
         self.write_inode(&inode);
         Ok(())
     }

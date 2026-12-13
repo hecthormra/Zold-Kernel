@@ -158,8 +158,9 @@ loader/                  # independent zold-loader bootloader (BIOS MBR + stage 
 loader-efi/              # independent zold-loader-efi bootloader (freestanding Rust UEFI app)
 user/                    # native Rust ring-3 programs: hello, coreutils subset,
 │                        #   ksh (native shell), kinit (init stub), login
-│                        #   (SHA-512-crypt /etc/shadow auth), ps, stty, df,
-│                        #   uptime
+│                        #   (SHA-512-crypt /etc/shadow auth, drops to the
+│                        #   account uid/gid), ps, stty, df, uptime, id,
+│                        #   chmod, chown, ztest (regression suite)
 kports/                  # out-of-tree package recipes: kpkg, kinit-rc, kcc,
                          #   klibc, jails, kash/ksh/kzsh, rust-minimal, ...
 ```

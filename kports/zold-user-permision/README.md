@@ -1,7 +1,8 @@
-# zold-user-permision — user/permission admin (scaffold)
+# zold-user-permision — user/permission admin
 
-Status: **scaffold.**  Package name recorded verbatim as requested.
-Reserved for user/permission administration helpers on top of
-`zold-shadow`.  Blocked on a real kernel uid/gid model (today `getuid`
-and `getgid` return 0), so it fails loudly instead of faking permission
-checks.
+Status: **implemented.**  Package name recorded verbatim as requested.
+Ships the native `id`, `chmod` and `chown` applets built from the `user/`
+crate on top of the kernel credential model (`getuid`/`setuid` family,
+per-file owners and permission checks in the compatibility layer) and
+`zold-shadow` account data.  `chown` resolves group names through
+`/etc/passwd` primary gids because there is no group database yet.

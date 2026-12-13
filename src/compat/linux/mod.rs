@@ -114,14 +114,27 @@ pub fn handle(frame: &mut InterruptFrame) {
         SYS_BRK => sys_brk(a1),
         SYS_READV => sys_readv(a1, a2, a3),
         SYS_WRITEV => sys_writev(a1, a2, a3),
-        SYS_ACCESS => sys_access(a1),
+        SYS_ACCESS => sys_access(a1, a2),
         SYS_SCHED_YIELD => Ok(0),
         SYS_MADVISE => Ok(0),
         SYS_NANOSLEEP => sys_nanosleep(a1, a2),
         SYS_GETPID | SYS_GETTID => sys_getpid(),
         SYS_GETPPID => sys_getppid(),
-        SYS_GETUID | SYS_GETEUID => Ok(0),
-        SYS_GETGID | SYS_GETEGID => Ok(0),
+        SYS_GETUID => sys_getuid(),
+        SYS_GETEUID => sys_geteuid(),
+        SYS_GETGID => sys_getgid(),
+        SYS_GETEGID => sys_getegid(),
+        SYS_SETUID => sys_setuid(a1),
+        SYS_SETGID => sys_setgid(a1),
+        SYS_SETREUID => sys_setreuid(a1, a2),
+        SYS_SETREGID => sys_setregid(a1, a2),
+        SYS_SETRESUID => sys_setresuid(a1, a2, a3),
+        SYS_SETRESGID => sys_setresgid(a1, a2, a3),
+        SYS_GETGROUPS => sys_getgroups(a1, a2),
+        SYS_SETGROUPS => sys_setgroups(a1, a2),
+        SYS_CHOWN => sys_chown(a1, a2, a3),
+        SYS_LCHOWN => sys_chown(a1, a2, a3),
+        SYS_FCHOWN => sys_fchown(a1, a2, a3),
         SYS_UNAME => sys_uname(a1),
         SYS_FCNTL => sys_fcntl(a1, a2, a3),
         SYS_GETCWD => sys_getcwd(a1, a2),
@@ -450,9 +463,9 @@ fn sys_newfstatat(dirfd: u64, path: u64, buffer: u64, _flags: u64) -> Result<i64
     Ok(0)
 }
 
-fn sys_access(path: u64) -> Result<i64, i64> {
+fn sys_access(path: u64, mode: u64) -> Result<i64, i64> {
     let path = uaccess::read_path(path)?;
-    process::with_context(|context| context.access_path(path.as_str()).map(|_| 0))?
+    process::with_context(|context| context.access_path(path.as_str(), mode as u32).map(|_| 0))?
 }
 
 fn sys_getdents64(fd: u64, buffer: u64, count: u64) -> Result<i64, i64> {
@@ -728,6 +741,118 @@ fn sys_chmod(path: u64, mode: u64) -> Result<i64, i64> {
 
 fn sys_fchmod(fd: u64, mode: u64) -> Result<i64, i64> {
     process::with_context(|context| context.fchmod(fd, mode as u32).map(|_| 0))?
+}
+
+/// Interpret a uid/gid register: `u32::MAX` is the `-1` "leave unchanged"
+/// sentinel used by the `set*re*`/`setres*` calls; anything else is an id.
+fn id_arg(register: u64) -> i64 {
+    let id = register as u32;
+    if id == u32::MAX {
+        -1
+    } else {
+        id as i64
+    }
+}
+
+fn sys_getuid() -> Result<i64, i64> {
+    process::with_context(|context| Ok(context.ids().0 as i64))?
+}
+
+fn sys_geteuid() -> Result<i64, i64> {
+    process::with_context(|context| Ok(context.ids().1 as i64))?
+}
+
+fn sys_getgid() -> Result<i64, i64> {
+    process::with_context(|context| Ok(context.ids().2 as i64))?
+}
+
+fn sys_getegid() -> Result<i64, i64> {
+    process::with_context(|context| Ok(context.ids().3 as i64))?
+}
+
+fn sys_setuid(uid: u64) -> Result<i64, i64> {
+    process::with_context(|context| context.setuid(uid as u32).map(|_| 0))?
+}
+
+fn sys_setgid(gid: u64) -> Result<i64, i64> {
+    process::with_context(|context| context.setgid(gid as u32).map(|_| 0))?
+}
+
+fn sys_setreuid(ruid: u64, euid: u64) -> Result<i64, i64> {
+    process::with_context(|context| context.setreuid(id_arg(ruid), id_arg(euid)).map(|_| 0))?
+}
+
+fn sys_setregid(rgid: u64, egid: u64) -> Result<i64, i64> {
+    process::with_context(|context| context.setregid(id_arg(rgid), id_arg(egid)).map(|_| 0))?
+}
+
+fn sys_setresuid(ruid: u64, euid: u64, suid: u64) -> Result<i64, i64> {
+    process::with_context(|context| {
+        context
+            .setresuid(id_arg(ruid), id_arg(euid), id_arg(suid))
+            .map(|_| 0)
+    })?
+}
+
+fn sys_setresgid(rgid: u64, egid: u64, sgid: u64) -> Result<i64, i64> {
+    process::with_context(|context| {
+        context
+            .setresgid(id_arg(rgid), id_arg(egid), id_arg(sgid))
+            .map(|_| 0)
+    })?
+}
+
+fn sys_getgroups(size: u64, list: u64) -> Result<i64, i64> {
+    let groups =
+        process::with_context(|context| Ok::<alloc::vec::Vec<u32>, i64>(context.supplementary_groups().to_vec()))??;
+    if list == 0 {
+        return Ok(groups.len() as i64);
+    }
+    if (size as usize) < groups.len() {
+        return Err(EINVAL);
+    }
+    let mut bytes = [0u8; 32 * 4];
+    let count = groups.len().min(32);
+    for (index, gid) in groups[..count].iter().enumerate() {
+        bytes[index * 4..index * 4 + 4].copy_from_slice(&gid.to_le_bytes());
+    }
+    uaccess::copy_to_user(list, &bytes[..count * 4])?;
+    Ok(count as i64)
+}
+
+fn sys_setgroups(size: u64, list: u64) -> Result<i64, i64> {
+    if size > 32 {
+        return Err(EINVAL);
+    }
+    let mut bytes = [0u8; 32 * 4];
+    if size > 0 {
+        uaccess::copy_from_user(&mut bytes[..size as usize * 4], list)?;
+    }
+    let mut groups = [0u32; 32];
+    for index in 0..size as usize {
+        groups[index] = u32::from_le_bytes([
+            bytes[index * 4],
+            bytes[index * 4 + 1],
+            bytes[index * 4 + 2],
+            bytes[index * 4 + 3],
+        ]);
+    }
+    process::with_context(|context| context.setgroups(&groups[..size as usize]).map(|_| 0))?
+}
+
+fn sys_chown(path: u64, uid: u64, gid: u64) -> Result<i64, i64> {
+    let path = uaccess::read_path(path)?;
+    process::with_context(|context| {
+        context
+            .chown_path(path.as_str(), id_arg(uid), id_arg(gid))
+            .map(|_| 0)
+    })?
+}
+
+fn sys_fchown(fd: u64, uid: u64, gid: u64) -> Result<i64, i64> {
+    process::with_context(|context| {
+        context.fchown(fd, id_arg(uid), id_arg(gid)).map(|_| 0)
+    })?
 }
 
 fn sys_statfs(path: u64, buffer: u64) -> Result<i64, i64> {

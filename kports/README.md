@@ -50,8 +50,8 @@ every name there exists below as a recipe.  Real builds are proven by
 | `zold-ultils-unix` | Implemented subset natively in Rust (`test basename dirname head wc`). |
 | `zold-runtime-dir` | Runtime directory layout package (`bin`, `etc/kinit.d`, `var/lib/kpkg`, ...). |
 | `jails` | Minimal `jail` launcher script on top of the kernel `chroot`-like confinement; no namespaces/uid isolation yet. |
-| `zold-shadow` | Implemented authentication subset: `login` verifies `$6$` SHA-512-crypt hashes against `/etc/shadow`; admin tools still await a kernel uid/gid model (`getuid` returns 0). |
-| `zold-user-permision` | Scaffold (requested spelling); blocked on a kernel uid/gid model. |
+| `zold-shadow` | Implemented authentication subset: `login` verifies `$6$` SHA-512-crypt hashes against `/etc/shadow` and drops to the account's uid/gid from `/etc/passwd`; user/group administration helpers live in `zold-user-permision`. |
+| `zold-user-permision` | Implemented natively in Rust (`id`, `chmod`, `chown`) on the kernel credential model. |
 | `zold-system-procs` | Implemented natively in Rust (`ps`) over the synthesized `/proc`. |
 | `zold-system-tty` | Implemented natively in Rust (`stty`) over the termios ioctls. |
 | `zold-kernel` | Implemented: builds the kernel from the surrounding tree, installs `boot/zold-kernel`. |
