@@ -79,6 +79,8 @@ below are ordered so that each one builds on a tested foundation.
 - [x] Process creation (`fork`/`execve`/`wait4`) in the compat layer
 - [x] Pipes and `poll` (signals still future work)
 - [x] Native `ksh` shell + coreutils subset (echo/cat/ls/pwd/true/false/mkdir/rm/touch)
+- [x] Native `login` with SHA-512-crypt `/etc/shadow` verification (account
+      authentication; credential switching still awaits the uid/gid model)
 - [x] Shell-script package manager `kpkg` + `kpkg-deps` and the full `kports/` recipe set
 - [x] Independent `zold-loader` bootloader (alternative to the GRUB ISO)
 - [x] Independent `zold-loader-efi` UEFI bootloader + BIOS/UEFI hybrid ISO

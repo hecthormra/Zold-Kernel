@@ -1,6 +1,6 @@
 pkgname=zold-shadow
 pkgver=0.1.0
-pkgdesc="User account database (/etc/passwd, /etc/shadow) tooling (scaffold)"
+pkgdesc="Account authentication: login + /etc/passwd,/etc/shadow skeleton"
 arch=x86_64
-source=
+source=../../user
 depends=zold-system-lib

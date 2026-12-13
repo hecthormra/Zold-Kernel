@@ -1,5 +1,10 @@
-# zold-system-procs — process tools (scaffold)
+# zold-system-procs — process tools
 
-Status: **scaffold.**  Reserved for process inspection utilities
-built on `zold-system-lib` (the compat layer's `fork`/`execve`/`wait4`
-state).  No `/proc` filesystem exists yet, so this fails loudly.
+Status: **implemented subset, natively in Rust**: `ps`
+(`user/src/bin/ps.rs`) enumerates `/proc/<pid>/status`, which the compat
+layer synthesizes from the cooperative process registry.  Suspended forked
+parents report `S`; the running process reports `R`.  `ps -p PID` filters to
+one process.
+
+`top` and interactive refresh are not ported yet; they will join once the
+scheduler and `/proc` expose per-process CPU accounting.

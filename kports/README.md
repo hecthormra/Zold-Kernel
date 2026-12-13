@@ -46,14 +46,14 @@ every name there exists below as a recipe.  Real builds are proven by
 | `zold-core-ultils` | Implemented subset natively in Rust (`echo cat ls pwd true false mkdir rm touch`); requested spelling of the coreutils slot. |
 | `zoldos-coreutils` | Earlier recipe for the same native crate (subset `echo cat ls pwd true false`). |
 | `zold-system-lib` | Implemented: packages the `zoldrt` library (`usr/lib/libzoldrt.rlib`). |
-| `zold-ultils-system` | Implemented subset natively in Rust (`uname`); `df`/`ps` await kernel support. |
+| `zold-ultils-system` | Implemented subset natively in Rust (`uname df uptime`). |
 | `zold-ultils-unix` | Implemented subset natively in Rust (`test basename dirname head wc`). |
 | `zold-runtime-dir` | Runtime directory layout package (`bin`, `etc/kinit.d`, `var/lib/kpkg`, ...). |
 | `jails` | Minimal `jail` launcher script on top of the kernel `chroot`-like confinement; no namespaces/uid isolation yet. |
-| `zold-shadow` | Scaffold: account database; blocked on a kernel uid/gid model (`getuid` returns 0). |
-| `zold-user-permision` | Scaffold (requested spelling); blocked on `zold-shadow` + uid/gid model. |
-| `zold-system-procs` | Scaffold: process tools; no `/proc` yet. |
-| `zold-system-tty` | Scaffold: tty tools; no termios ioctls yet. |
+| `zold-shadow` | Implemented authentication subset: `login` verifies `$6$` SHA-512-crypt hashes against `/etc/shadow`; admin tools still await a kernel uid/gid model (`getuid` returns 0). |
+| `zold-user-permision` | Scaffold (requested spelling); blocked on a kernel uid/gid model. |
+| `zold-system-procs` | Implemented natively in Rust (`ps`) over the synthesized `/proc`. |
+| `zold-system-tty` | Implemented natively in Rust (`stty`) over the termios ioctls. |
 | `zold-kernel` | Implemented: builds the kernel from the surrounding tree, installs `boot/zold-kernel`. |
 | `zold-kernel-modules` | Scaffold: no module loader exists; all drivers are built in. |
 | `zold-loader-legacy` | Implemented: independent BIOS loader (`loader/`), installs `boot/zold-loader.img`. |

@@ -1,6 +1,6 @@
 pkgname=zold-system-tty
 pkgver=0.1.0
-pkgdesc="Terminal and console configuration tools (scaffold)"
+pkgdesc="Native console configuration (stty) over termios ioctls"
 arch=x86_64
-source=
+source=../../user
 depends=zold-system-lib

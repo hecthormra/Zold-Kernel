@@ -24,9 +24,20 @@ export RUSTFLAGS="-C panic=abort \
 
 cargo build --release --manifest-path "$USER_DIR/Cargo.toml" --target "$TARGET"
 
-for prog in hello echo cat ls pwd true false ksh kinit mkdir rm touch grep tar sed test basename dirname head wc uname; do
+for prog in hello echo cat ls pwd true false ksh kinit mkdir rm touch grep tar sed test \
+    basename dirname head wc uname stty df uptime ps login; do
     cp "$CARGO_TARGET_DIR/$TARGET/release/$prog" "$IMAGE/bin/$prog"
+    # Stripping keeps the archive small while the initramfs is still embedded
+    # in the kernel image (the linker ASSERT guards the 0x400000 EFI loader).
+    strip -s "$IMAGE/bin/$prog"
 done
+
+# Minimal account database.  `login` is fail-closed: by default root is
+# locked (`!`).  Pass a real `$6$...` hash at build time to enable logins:
+#   ZOLD_ROOT_HASH='$6$...' ./scripts/user-build.sh
+printf 'root:x:0:0:root:/:/bin/ksh\n' > "$IMAGE/etc/passwd"
+printf 'root:%s:0:0:99999:7:::\n' "${ZOLD_ROOT_HASH:-!}" > "$IMAGE/etc/shadow"
+chmod 600 "$IMAGE/etc/shadow"
 
 if [ -f "$ROOT/kports/kpkg/kpkg" ]; then
     cp "$ROOT/kports/kpkg/kpkg" "$IMAGE/bin/kpkg"

@@ -90,6 +90,33 @@ for requested in $(grep '^- ' "$ROOT/kports/PACKAGES.md" | sed 's/^- //'); do
     fi
 done
 
+# Packages that gained native implementations must build from the real crate,
+# not from the fail-loudly scaffold stub, and the binaries they name must exist.
+for pkg in zold-system-procs zold-system-tty zold-ultils-system zold-shadow; do
+    if grep -q 'not ported yet' "$ROOT/kports/$pkg/build.sh"; then
+        echo "kpkg-test: $pkg is still a scaffold stub" >&2
+        exit 1
+    fi
+    grep -q '^source=\.\./\.\./user$' "$ROOT/kports/$pkg/recipe.sh" || {
+        echo "kpkg-test: $pkg does not build from the user crate" >&2
+        exit 1
+    }
+    test -x "$ROOT/kports/$pkg/build.sh" || {
+        echo "kpkg-test: $pkg build.sh is not executable" >&2
+        exit 1
+    }
+    test -f "$ROOT/kports/$pkg/package.sh" || {
+        echo "kpkg-test: $pkg has no package.sh" >&2
+        exit 1
+    }
+done
+for prog in login ps stty df uptime; do
+    test -f "$ROOT/user/src/bin/$prog.rs" || {
+        echo "kpkg-test: missing native source for $prog" >&2
+        exit 1
+    }
+done
+
 # kpkg-deps resolves the real repository graph (dependencies first, deduped)
 deps_out=$(KPKG_REPO="$ROOT/kports" sh "$ROOT/kports/kpkg-deps/kpkg-deps" vim kinit)
 expected_deps="klibc

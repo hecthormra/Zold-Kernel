@@ -1,6 +1,10 @@
-# zold-system-tty — tty tools (scaffold)
+# zold-system-tty — tty tools
 
-Status: **scaffold.**  Reserved for terminal/console configuration
-tools on top of the kernel serial/VGA/framebuffer consoles and the USB
-HID keyboard path.  No termios ioctls exist in the compat layer yet, so
-this fails loudly.
+Status: **implemented subset, natively in Rust**: `stty`
+(`user/src/bin/stty.rs`) reads and writes the single console's termios state
+through `TCGETS`/`TCSETS`.  `stty -a` prints the flag words, `raw`/`sane`
+toggle raw mode and defaults, and `icanon`/`-icanon`/`echo`/`-echo` adjust
+canonical input.  stdin read honours the resulting `ICANON`/`ECHO` bits.
+
+Named baud-rate and per-line speed tables are not ported yet; there is one
+global console rather than many ttys.

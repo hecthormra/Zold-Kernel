@@ -6,6 +6,20 @@ All notable changes to Zold-Kernel are documented here.
 
 ### Added
 
+- Native account authentication: `user/src/sha512crypt.rs` is an original
+  `no_std`, allocation-free implementation of Ulrich Drepper's SHA-512-crypt
+  specification (digests A/B, DP/DS, sequences P/S, rounds loop and the
+  SHA-crypt base64 permutation), with a constant-time `verify()` for shadow
+  entries.  `user/tests/sha512crypt.rs` cross-checks fixed vectors and live
+  output against `openssl passwd -6`/Perl `crypt` for empty and 63/64/65/
+  127/128/129/200-byte passwords (run by `scripts/test.sh`).  The native
+  `login` binary hides password echo, verifies `$6$[rounds=N$]salt$digest`
+  against `/etc/shadow`, and execs the shell; a fresh image ships a
+  fail-closed locked-root entry (`ZOLD_ROOT_HASH` seeds a real one).
+- Native system applets on `zoldrt`: `ps` (synthesized `/proc`), `stty`
+  (termios `TCGETS`/`TCSETS`), `df` (`statfs`) and `uptime` (`/proc/uptime`);
+  the `zold-system-procs`, `zold-system-tty`, `zold-ultils-system` and
+  `zold-shadow` recipes now build these instead of failing as scaffolds.
 - Native userland ports: `grep` (fixed-string `-i/-v/-n/-c`), `tar` (USTAR create/list/extract subset), `sed` (literal `s///`/`d`/`p` subset) and the `zold-ultils-unix` set (`test`, `basename`, `dirname`, `head`, `wc`), all natively in Rust on `zoldrt` with honest documented subsets; their `kports/` recipes are real builds now.  `xz` and `vim` remain scaffolds.
 - Writable UFS2 root filesystem (`src/fs/ufs2.rs`, `src/fs/root.rs`): a real
   UFS2 formatter/allocator with direct/single/double-indirect block

@@ -1,6 +1,6 @@
 pkgname=zold-system-procs
 pkgver=0.1.0
-pkgdesc="Process inspection tools (scaffold)"
+pkgdesc="Native process inspection (ps) over /proc"
 arch=x86_64
-source=
+source=../../user
 depends=zold-system-lib

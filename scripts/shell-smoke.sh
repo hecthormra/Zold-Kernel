@@ -68,6 +68,10 @@ send() {
 send 'test' 3
 send 'echo zold-shell-marker' 2
 send 'uptime' 2
+send 'run /bin/uptime' 2
+send 'run /bin/ps' 2
+send 'run /bin/df' 2
+send 'run /bin/stty -a' 2
 send 'ls /bin' 2
 send 'cat /etc/motd' 2
 send 'run /bin/hello' 3
@@ -115,6 +119,10 @@ if grep -q "zold-shell-marker" "$LOG" \
     && grep -q "1 /etc/motd" "$LOG" \
     && grep -q "test-ok" "$LOG" \
     && grep -q "^0\.2\.0" "$LOG" \
+    && grep -q "^up [0-9][0-9.]* seconds" "$LOG" \
+    && grep -q "PID TTY          STAT TIME COMMAND" "$LOG" \
+    && grep -q "^zoldufs2" "$LOG" \
+    && grep -q "speed 38400 baud" "$LOG" \
     && grep -q "rust-minimal" "$LOG" \
     && grep -q "\[shell\] /bin/ksh exited with status 0" "$LOG" \
     && grep -q "\[shell\] halting" "$LOG"; then

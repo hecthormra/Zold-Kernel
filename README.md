@@ -58,7 +58,7 @@ freestanding ELF: no Linux ABI, no libc, custom entry point and linker script.
 ./scripts/run.sh         # boot in QEMU, serial console on the terminal
 ./scripts/run.sh --gui   # boot with a QEMU window (VGA console visible)
 ./scripts/run-uefi.sh    # boot the hybrid ISO under OVMF/EDK2
-./scripts/test.sh        # host unit tests (39 tests)
+./scripts/test.sh        # host unit tests (42 kernel tests + SHA-512-crypt vectors)
 ./scripts/smoke.sh       # headless boot test, checks stage banner + ring 3
 ./scripts/shell-smoke.sh # boots, drives kernel shell + ksh + kpkg in ring 3
 ./scripts/kpkg-test.sh   # host test of the shell-script package manager
@@ -157,7 +157,9 @@ src/
 loader/                  # independent zold-loader bootloader (BIOS MBR + stage 2)
 loader-efi/              # independent zold-loader-efi bootloader (freestanding Rust UEFI app)
 user/                    # native Rust ring-3 programs: hello, coreutils subset,
-│                        #   ksh (native shell), kinit (init stub)
+│                        #   ksh (native shell), kinit (init stub), login
+│                        #   (SHA-512-crypt /etc/shadow auth), ps, stty, df,
+│                        #   uptime
 kports/                  # out-of-tree package recipes: kpkg, kinit-rc, kcc,
                          #   klibc, jails, kash/ksh/kzsh, rust-minimal, ...
 ```

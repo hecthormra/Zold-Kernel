@@ -8,6 +8,8 @@
 #![no_std]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod sha512crypt;
+
 use core::ffi::c_void;
 use core::panic::PanicInfo;
 
@@ -16,6 +18,8 @@ pub const SYS_WRITE: u64 = 1;
 pub const SYS_CLOSE: u64 = 3;
 pub const SYS_STAT: u64 = 4;
 pub const SYS_FSTAT: u64 = 5;
+pub const SYS_LSEEK: u64 = 8;
+pub const SYS_IOCTL: u64 = 16;
 pub const SYS_POLL: u64 = 7;
 pub const SYS_MMAP: u64 = 9;
 pub const SYS_MUNMAP: u64 = 11;
@@ -26,8 +30,17 @@ pub const SYS_FORK: u64 = 57;
 pub const SYS_EXECVE: u64 = 59;
 pub const SYS_WAIT4: u64 = 61;
 pub const SYS_GETPID: u64 = 39;
+pub const SYS_GETPPID: u64 = 110;
 pub const SYS_EXIT: u64 = 60;
 pub const SYS_UNAME: u64 = 63;
+pub const SYS_CHMOD: u64 = 90;
+pub const SYS_FCHMOD: u64 = 91;
+pub const SYS_STATFS: u64 = 137;
+pub const SYS_FSTATFS: u64 = 138;
+pub const SYS_GETUID: u64 = 102;
+pub const SYS_GETGID: u64 = 104;
+pub const SYS_GETEUID: u64 = 107;
+pub const SYS_GETEGID: u64 = 108;
 pub const SYS_GETCWD: u64 = 79;
 pub const SYS_CHDIR: u64 = 80;
 pub const SYS_CHROOT: u64 = 161;
@@ -42,6 +55,27 @@ pub const SYS_GETDENTS64: u64 = 217;
 
 pub const AT_FDCWD: u64 = (-100i64) as u64;
 pub const AT_REMOVEDIR: u64 = 0x200;
+pub const SEEK_SET: u64 = 0;
+pub const SEEK_CUR: u64 = 1;
+pub const SEEK_END: u64 = 2;
+// termios request codes and c_lflag/c_iflag bits (public x86_64 UAPI)
+pub const TCGETS: u64 = 0x5401;
+pub const TCSETS: u64 = 0x5402;
+pub const TCSETSW: u64 = 0x5403;
+pub const TCSETSF: u64 = 0x5404;
+pub const TIOCGWINSZ: u64 = 0x5413;
+pub const TERM_ISIG: u32 = 0x0001;
+pub const TERM_ICANON: u32 = 0x0002;
+pub const TERM_ECHO: u32 = 0x0008;
+pub const TERM_ECHOE: u32 = 0x0010;
+pub const TERM_IEXTEN: u32 = 0x8000;
+pub const TERM_IXON: u32 = 0x0400;
+pub const TERM_ICRNL: u32 = 0x0100;
+/// Size of an x86_64 `struct termios` (c_iflag/c_oflag/c_cflag/c_lflag,
+/// c_line and the 32 control chars).
+pub const TERMIOS_SIZE: usize = 36;
+pub const TERMIOS_LFLAG: usize = 12;
+pub const TERMIOS_IFLAG: usize = 0;
 pub const O_RDONLY: u64 = 0;
 pub const O_WRONLY: u64 = 1;
 pub const O_CREAT: u64 = 0o100;
@@ -400,6 +434,173 @@ pub fn read_line(fd: i64, buffer: &mut [u8]) -> usize {
         }
     }
     count
+}
+
+// ---------------------------------------------------------------------------
+// Additional syscall wrappers (public x86_64 ABI, implemented by Zold-Kernel)
+// ---------------------------------------------------------------------------
+
+pub fn getppid() -> i64 {
+    // SAFETY: no pointers are involved.
+    unsafe { syscall(SYS_GETPPID, 0, 0, 0, 0, 0, 0) }
+}
+
+pub fn getuid() -> u32 {
+    // SAFETY: no pointers are involved.
+    unsafe { syscall(SYS_GETUID, 0, 0, 0, 0, 0, 0) as u32 }
+}
+
+pub fn getgid() -> u32 {
+    // SAFETY: no pointers are involved.
+    unsafe { syscall(SYS_GETGID, 0, 0, 0, 0, 0, 0) as u32 }
+}
+
+pub fn geteuid() -> u32 {
+    // SAFETY: no pointers are involved.
+    unsafe { syscall(SYS_GETEUID, 0, 0, 0, 0, 0, 0) as u32 }
+}
+
+pub fn getegid() -> u32 {
+    // SAFETY: no pointers are involved.
+    unsafe { syscall(SYS_GETEGID, 0, 0, 0, 0, 0, 0) as u32 }
+}
+
+pub fn lseek(fd: i64, offset: i64, whence: u64) -> i64 {
+    // SAFETY: no pointers are involved.
+    unsafe { syscall(SYS_LSEEK, fd as u64, offset as u64, whence, 0, 0, 0) }
+}
+
+pub fn ioctl(fd: i64, request: u64, argument: u64) -> i64 {
+    // SAFETY: validity of `argument` depends on `request`; the kernel checks
+    // every user pointer before reading or writing it.
+    unsafe { syscall(SYS_IOCTL, fd as u64, request, argument, 0, 0, 0) }
+}
+
+pub fn tcgetattr(fd: i64, termios: &mut [u8; TERMIOS_SIZE]) -> i64 {
+    ioctl(fd, TCGETS, termios.as_mut_ptr() as u64)
+}
+
+pub fn tcsetattr(fd: i64, termios: &[u8; TERMIOS_SIZE]) -> i64 {
+    ioctl(fd, TCSETS, termios.as_ptr() as u64)
+}
+
+pub fn chmod(path: &[u8], mode: u32) -> i64 {
+    // `path` must be NUL-terminated.
+    // SAFETY: the kernel validates the user path pointer.
+    unsafe { syscall(SYS_CHMOD, path.as_ptr() as u64, mode as u64, 0, 0, 0, 0) }
+}
+
+pub fn fchmod(fd: i64, mode: u32) -> i64 {
+    // SAFETY: no pointers are involved.
+    unsafe { syscall(SYS_FCHMOD, fd as u64, mode as u64, 0, 0, 0, 0) }
+}
+
+/// The subset of x86_64 `struct statfs` (112 bytes) native programs need:
+/// block size at 8, total/free/available blocks at 16/24/32, file counts
+/// at 40/48, maximum name length at 64, fragment size at 72.
+pub struct StatFs {
+    pub block_size: u64,
+    pub blocks: u64,
+    pub bfree: u64,
+    pub bavail: u64,
+    pub files: u64,
+    pub ffree: u64,
+    pub namelen: u64,
+    pub fragment_size: u64,
+}
+
+fn decode_statfs(buffer: &[u8; 112]) -> StatFs {
+    let get = |offset: usize| {
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&buffer[offset..offset + 8]);
+        u64::from_le_bytes(bytes)
+    };
+    StatFs {
+        block_size: get(8),
+        blocks: get(16),
+        bfree: get(24),
+        bavail: get(32),
+        files: get(40),
+        ffree: get(48),
+        namelen: get(64),
+        fragment_size: get(72),
+    }
+}
+
+pub fn statfs(path: &[u8]) -> Result<StatFs, i64> {
+    // `path` must be NUL-terminated.
+    let mut buffer = [0u8; 112];
+    // SAFETY: both pointers are valid for the duration of the call.
+    let result = unsafe {
+        syscall(
+            SYS_STATFS,
+            path.as_ptr() as u64,
+            buffer.as_mut_ptr() as u64,
+            0,
+            0,
+            0,
+            0,
+        )
+    };
+    if result < 0 {
+        Err(result)
+    } else {
+        Ok(decode_statfs(&buffer))
+    }
+}
+
+pub fn fstatfs(fd: i64) -> Result<StatFs, i64> {
+    let mut buffer = [0u8; 112];
+    // SAFETY: `buffer` is a valid writable user range for the call.
+    let result = unsafe {
+        syscall(
+            SYS_FSTATFS,
+            fd as u64,
+            buffer.as_mut_ptr() as u64,
+            0,
+            0,
+            0,
+            0,
+        )
+    };
+    if result < 0 {
+        Err(result)
+    } else {
+        Ok(decode_statfs(&buffer))
+    }
+}
+
+/// Build a NUL-terminated `/proc/<pid>/status` path in `dst`.
+pub fn proc_status_path(pid: u64, dst: &mut [u8; 128]) -> &[u8] {
+    const PREFIX: &[u8] = b"/proc/";
+    const SUFFIX: &[u8] = b"/status";
+    let mut digits = [0u8; 20];
+    let mut count = 0usize;
+    let mut value = pid;
+    if value == 0 {
+        digits[0] = b'0';
+        count = 1;
+    }
+    while value != 0 {
+        digits[count] = b'0' + (value % 10) as u8;
+        value /= 10;
+        count += 1;
+    }
+    let mut offset = 0usize;
+    for &byte in PREFIX {
+        dst[offset] = byte;
+        offset += 1;
+    }
+    for index in 0..count {
+        dst[offset] = digits[count - 1 - index];
+        offset += 1;
+    }
+    for &byte in SUFFIX {
+        dst[offset] = byte;
+        offset += 1;
+    }
+    dst[offset] = 0;
+    &dst[..=offset]
 }
 
 fn copy_cstr(dst: &mut [u8], text: &str) -> usize {

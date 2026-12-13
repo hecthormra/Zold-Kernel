@@ -6,7 +6,7 @@
 use zoldrt::*;
 
 #[no_mangle]
-pub extern "C" fn _start_rust(argc: u64, argv: *const *const u8) -> ! {
+pub extern "C" fn _start_rust(_argc: u64, argv: *const *const u8) -> ! {
     let Some(arg) = get_arg(argv, 1) else {
         eprint("usage: dirname <path>\n");
         exit(1);
