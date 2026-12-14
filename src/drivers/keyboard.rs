@@ -35,7 +35,7 @@ const MAP: [u8; 59] = [
     b'0',
     b'-',
     b'=',
-    SCANCODE_BACKSPACE,
+    0x08, // backspace
     SCANCODE_TAB,
     b'q',
     b'w',
@@ -49,7 +49,7 @@ const MAP: [u8; 59] = [
     b'p',
     b'[',
     b']',
-    SCANCODE_ENTER,
+    b'\r', // enter
     SCANCODE_LEFT_CTRL,
     b'a',
     b's',
@@ -97,7 +97,7 @@ const SHIFTED: [u8; 59] = [
     b')',
     b'_',
     b'+',
-    SCANCODE_BACKSPACE,
+    0x08, // backspace
     SCANCODE_TAB,
     b'Q',
     b'W',
@@ -111,7 +111,7 @@ const SHIFTED: [u8; 59] = [
     b'P',
     b'{',
     b'}',
-    SCANCODE_ENTER,
+    b'\r', // enter
     SCANCODE_LEFT_CTRL,
     b'A',
     b'S',
