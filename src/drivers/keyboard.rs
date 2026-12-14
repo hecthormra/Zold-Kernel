@@ -3,11 +3,73 @@
 //! IRQ1 fills a small ring buffer.  The bootstrap shell consumes characters
 //! from this buffer without touching the hardware directly.
 
-use crate::arch::x86_64::port::inb;
+use crate::arch::x86_64::port::{inb, outb};
 use crate::sync::SpinLock;
 
 const DATA_PORT: u16 = 0x60;
+const STATUS_PORT: u16 = 0x64;
 const BUFFER_SIZE: usize = 256;
+
+const PS2_ACK: u8 = 0xFA;
+const PS2_SET_SCANCODE: u8 = 0xF0;
+const PS2_SET_SCANCODE_SET1: u8 = 0x01;
+const PS2_WRITE_TO_DEVICE: u8 = 0xD4;
+const PS2_ENABLE_DEVICE: u8 = 0xF4;
+
+/// Wait until the PS/2 controller input buffer is empty (ready to accept a
+/// command byte).
+fn wait_input_empty() {
+    for _ in 0..100_000 {
+        let status = unsafe { inb(STATUS_PORT) };
+        if status & 0x02 == 0 {
+            return;
+        }
+    }
+}
+
+/// Wait until the PS/2 controller output buffer is full (data available).
+fn wait_output_full() {
+    for _ in 0..100_000 {
+        let status = unsafe { inb(STATUS_PORT) };
+        if status & 0x01 != 0 {
+            return;
+        }
+    }
+}
+
+/// Send one command byte to the PS/2 controller (via port 0x64).
+fn controller_cmd(byte: u8) -> bool {
+    wait_input_empty();
+    // SAFETY: talking to the PS/2 controller is safe during early boot; only
+    // the keyboard driver uses these ports.
+    unsafe { outb(STATUS_PORT, byte) };
+    wait_output_full();
+    let response = unsafe { inb(DATA_PORT) };
+    response == PS2_ACK
+}
+
+/// Send one data byte to the currently selected PS/2 device (via port 0x60),
+/// preceded by the 0xD4 "write to device" controller command.
+fn device_cmd(byte: u8) -> bool {
+    wait_input_empty();
+    // SAFETY: talking to the PS/2 controller is safe during early boot.
+    unsafe { outb(STATUS_PORT, PS2_WRITE_TO_DEVICE) };
+    wait_input_empty();
+    unsafe { outb(DATA_PORT, byte) };
+    wait_output_full();
+    let response = unsafe { inb(DATA_PORT) };
+    response == PS2_ACK
+}
+
+/// Initialise the PS/2 keyboard: switch it to scan code set 1 (the set this
+/// driver decodes) and enable it so it generates IRQ1 interrupts.
+pub fn init() {
+    // Set scan code set 1 on the keyboard device.
+    let _ = controller_cmd(PS2_SET_SCANCODE);
+    let _ = device_cmd(PS2_SET_SCANCODE_SET1);
+    // Enable scanning.
+    let _ = device_cmd(PS2_ENABLE_DEVICE);
+}
 
 const SCANCODE_ESCAPE: u8 = 0x01;
 const SCANCODE_BACKSPACE: u8 = 0x0E;

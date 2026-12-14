@@ -209,6 +209,10 @@ pub fn boot(magic: u32, info_ptr: u32) -> ! {
 
     println!("[boot] stage 3 alive: memory, GDT/TSS, IDT, PIC, PIT");
 
+    // Initialise the PS/2 keyboard (scan code set 1) before any input is
+    // consumed, so Enter/Backspace work at the shell prompt.
+    drivers::keyboard::init();
+
     // USB is brought up after the timer and PIC: controller resets and
     // enumeration waits use the PIT.  A machine without UHCI simply logs that
     // USB is unavailable and continues booting.
