@@ -52,10 +52,14 @@ struct DescriptorPointer {
     base: u64,
 }
 
+pub const VECTOR_LAPIC_TIMER: u8 = 0x30;
+pub const VECTOR_SPURIOUS: u8 = 0xFF;
+
 extern "C" {
     static isr_stub_table: [u64; EXCEPTION_COUNT + IRQ_COUNT];
     fn isr_default();
     fn int80_stub();
+    fn lapic_timer_stub();
 }
 
 // `no_mangle` keeps the table in the final image.  Without external linkage the
@@ -80,6 +84,12 @@ pub fn init() {
         write_gate(
             VECTOR_SYSCALL,
             IdtEntry::new(int80_stub as *const () as u64, KERNEL_CODE_SELECTOR, 0, 3),
+        );
+        // Local APIC timer (BSP).  Spurious vector (0xFF) keeps the default
+        // stub but is handled as a no-op in dispatch (no EOI).
+        write_gate(
+            VECTOR_LAPIC_TIMER,
+            IdtEntry::new(lapic_timer_stub as *const () as u64, KERNEL_CODE_SELECTOR, 0, 0),
         );
 
         let idtr = DescriptorPointer {

@@ -189,6 +189,8 @@ pub fn boot(magic: u32, info_ptr: u32) -> ! {
         drivers::pit::uptime_ms()
     );
 
+
+
     // Prove that the legacy syscall gate is installed and reports ENOSYS for an
     // unknown number.  The real Linux ABI is exercised from ring 3 later.
     let result: u64;

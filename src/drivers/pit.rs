@@ -24,8 +24,13 @@ pub fn init() {
     }
 }
 
-pub fn on_irq() {
+/// Called by the active timer interrupt source (LAPIC timer or PIT IRQ0).
+pub fn on_tick() {
     TICKS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn on_irq() {
+    on_tick();
 }
 
 pub fn ticks() -> u64 {

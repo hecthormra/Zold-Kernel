@@ -44,7 +44,11 @@ below are ordered so that each one builds on a tested foundation.
 
 ## 0.3.0 — Timers, scheduling and SMP groundwork
 
-- [ ] APIC + IOAPIC, HPET or TSC deadline timer
+- [x] BSP Local APIC timer (xAPIC MMIO, PCD+PWT): calibrated by polling PIT
+      channel 2 (mode 0, 50 ms), periodic at 100 Hz (vector 0x30); PIT IRQ0
+      masked after hand-off.  LINT0=ExtINT, LINT1=NMI, spurious 0xFF handled
+      without EOI.  PIC+IRQ1 keyboard kept (no IOAPIC yet).
+- [ ] IOAPIC, HPET or TSC deadline timer
 - [ ] Per-CPU data via GS base
 - [ ] Preemptive round-robin scheduler with context switching
 - [ ] Kernel threads with priorities and sleeping

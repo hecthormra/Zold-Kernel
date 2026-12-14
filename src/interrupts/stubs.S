@@ -95,6 +95,14 @@ int80_stub:
     pushq $0x80
     jmp isr_common
 
+/* Local APIC timer (BSP, periodic).  Dispatched as a fixed vector; the
+ * handler must acknowledge via the LAPIC EOI register, not the PIC. */
+.global lapic_timer_stub
+lapic_timer_stub:
+    pushq $0
+    pushq $0x30
+    jmp isr_common
+
 /* x86_64 `syscall` entry point (Linux ABI, vector 0x81).
  *
  * `syscall` does not switch stacks: it leaves the user RSP in RSP and masks

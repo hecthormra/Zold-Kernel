@@ -6,6 +6,14 @@ All notable changes to Zold-Kernel are documented here.
 
 ### Added
 
+- BSP Local APIC timer (0.3.0, timer only): xAPIC MMIO mapped PCD+PWT (NX),
+  calibrated by polling PIT channel 2 in mode 0 over a 50 ms window (no IRQ0/
+  no sti dependency), then run as a periodic 100 Hz tick (vector 0x30, LAPIC
+  EOI; PIT IRQ0 masked after hand-off).  LINT0 is configured as ExtINT
+  (unmasked, for legacy PIC delivery) and LINT1 as NMI; spurious vector 0xFF
+  is handled without EOI.  Legacy PIC + IRQ1 PS/2 keyboard remains in use
+  (no IOAPIC/SMP/scheduler yet).
+
 - Initramfs loaded as a separate Multiboot2 module (0.5.0 step): the kernel
   no longer embeds `initramfs.tar` by default.  It takes the bootloader
   module (module range reserved in the frame allocator at boot), logs the

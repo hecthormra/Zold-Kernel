@@ -5,7 +5,7 @@
 
 use crate::arch::x86_64::{disable_interrupts, enable_interrupts, gdt, idt, paging};
 use crate::console;
-use crate::drivers::{keyboard, pit};
+use crate::drivers::{keyboard, lapic, pit};
 use core::arch::{asm, global_asm};
 
 global_asm!(include_str!("stubs.S"), options(att_syntax));
@@ -48,16 +48,39 @@ pub fn init() {
     pic::init();
     pit::init();
 
-    pic::unmask(0); // PIT
-    pic::unmask(1); // keyboard
+    // Calibrate and start the BSP Local APIC timer by polling the PIT
+    // counter (no IRQ0 / no sti dependency).  Falls back to PIT IRQ0 when
+    // no xAPIC is available.
+    let lapic = lapic::init(idt::VECTOR_LAPIC_TIMER);
+
+    if lapic.is_some() {
+        pic::mask(0); // PIT IRQ0 no longer drives the tick
+    } else {
+        pic::unmask(0); // PIT remains the tick source
+    }
+    pic::unmask(1); // keyboard (legacy PIC)
 
     crate::compat::linux::init();
 
     crate::println!("[irq] GDT/TSS loaded (kernel + user segments, IST1 for #DF)");
-    crate::println!("[irq] IDT loaded: 32 exceptions, 16 IRQs, int 0x80 gate");
-    crate::println!("[irq] PIC remapped to 0x20/0x28; PIT {} Hz; IRQ0/IRQ1 unmasked", pit::TICK_HZ);
+    crate::println!("[irq] IDT loaded: 32 exceptions, 16 IRQs, int 0x80 gate, lapic timer {:#x}", idt::VECTOR_LAPIC_TIMER);
+    if let Some(info) = lapic {
+        crate::println!(
+            "[irq] LAPIC BSP id={} ver={:#x} phys={:#010x} ticks/s={} (PCD+PWT mapped)",
+            info.id, info.version, info.phys, info.ticks_per_sec
+        );
+        crate::println!(
+            "[irq] timer source=lapic periodic {} Hz (vector {:#x}); PIT IRQ0 masked, IRQ1 keyboard unmasked; LINT0=ExtINT LINT1=NMI",
+            pit::TICK_HZ, idt::VECTOR_LAPIC_TIMER
+        );
+    } else {
+        crate::println!(
+            "[irq] LAPIC unavailable: timer source=pit {} Hz; PIC IRQ0/IRQ1 unmasked",
+            pit::TICK_HZ
+        );
+    }
 
-    // SAFETY: all handlers and the PIC are ready.
+    // SAFETY: all handlers and the PIC/LAPIC are ready.
     unsafe { crate::arch::x86_64::enable_interrupts() };
 }
 
@@ -69,6 +92,13 @@ pub extern "C" fn interrupt_dispatch(frame: *mut InterruptFrame) {
     match frame.vector {
         0..=31 => handle_exception(frame),
         32..=47 => handle_irq((frame.vector - 32) as u8),
+        vector if vector == idt::VECTOR_LAPIC_TIMER as u64 => {
+            pit::on_tick();
+            lapic::eoi();
+        }
+        vector if vector == idt::VECTOR_SPURIOUS as u64 => {
+            // Spurious LAPIC interrupt: no EOI.
+        }
         vector if vector == idt::VECTOR_SYSCALL as u64 => {
             // int 0x80 carries the Zold-native ABI owned by the core kernel.
             crate::compat::linux::handle_native(frame);
@@ -82,7 +112,7 @@ pub extern "C" fn interrupt_dispatch(frame: *mut InterruptFrame) {
 
 fn handle_irq(irq: u8) {
     match irq {
-        0 => pit::on_irq(),
+        0 => pit::on_tick(),
         1 => keyboard::on_irq(),
         _ => {}
     }
