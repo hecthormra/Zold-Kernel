@@ -40,30 +40,15 @@ fn wait_output_full() -> bool {
     false
 }
 
-/// Send one command byte to the PS/2 controller (via port 0x64).
-/// Returns false if the device does not acknowledge within the timeout.
-fn controller_cmd(byte: u8) -> bool {
-    if !wait_input_empty() {
-        return false;
-    }
-    // SAFETY: talking to the PS/2 controller is safe during early boot; only
-    // the keyboard driver uses these ports.
-    unsafe { outb(STATUS_PORT, byte) };
-    if !wait_output_full() {
-        return false;
-    }
-    let response = unsafe { inb(DATA_PORT) };
-    response == PS2_ACK
-}
-
-/// Send one data byte to the currently selected PS/2 device (via port 0x60),
-/// preceded by the 0xD4 "write to device" controller command.
-/// Returns false if the device does not acknowledge within the timeout.
+/// Send one byte to the keyboard device (via port 0x60), preceded by the
+/// 0xD4 "write to device" controller command.  Returns false if the device
+/// does not acknowledge within the timeout.
 fn device_cmd(byte: u8) -> bool {
     if !wait_input_empty() {
         return false;
     }
-    // SAFETY: talking to the PS/2 controller is safe during early boot.
+    // SAFETY: talking to the PS/2 controller is safe during boot; only the
+    // keyboard driver uses these ports.
     unsafe { outb(STATUS_PORT, PS2_WRITE_TO_DEVICE) };
     if !wait_input_empty() {
         return false;
@@ -76,14 +61,18 @@ fn device_cmd(byte: u8) -> bool {
     response == PS2_ACK
 }
 
-/// Probe whether a PS/2 keyboard is present by sending a harmless command
-/// (get scan code set) and checking for ACK.  Returns true when the device
-/// responds.
+/// Probe whether a PS/2 keyboard is present and switch it to scan code set
+/// 1.  Both bytes are *device* commands, so they must go through the 0xD4
+/// "write to device" controller command; 0xF0 sent to the controller itself
+/// (port 0x64) is not a valid i8042 command and made some firmware/QEMU
+/// configurations never deliver a response, hanging the probe at stage 3.
 fn probe_keyboard() -> bool {
-    if !controller_cmd(PS2_SET_SCANCODE) {
-        return false;
+    for _ in 0..3 {
+        if device_cmd(PS2_SET_SCANCODE) && device_cmd(PS2_SET_SCANCODE_SET1) {
+            return true;
+        }
     }
-    device_cmd(PS2_SET_SCANCODE_SET1)
+    false
 }
 
 /// Initialise the PS/2 keyboard: switch it to scan code set 1 (the set this
