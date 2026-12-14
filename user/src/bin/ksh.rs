@@ -26,7 +26,7 @@ const MAX_TOKENS: usize = 160;
 const MAX_COMMAND: usize = 8192;
 const MAX_LINE: usize = 512;
 const MAX_ARGS: usize = 64;
-const MAX_VARS: usize = 24;
+const MAX_VARS: usize = 64;
 const MAX_PARAMS: usize = 16;
 const MAX_FUNCTIONS: usize = 8;
 const MAX_STAGES: usize = 8;
@@ -476,6 +476,7 @@ impl FunctionDef {
 struct Shell {
     vars: [[u8; 128]; MAX_VARS],
     var_lens: [u8; MAX_VARS],
+    var_exported: [bool; MAX_VARS],
     var_count: u8,
     params: [[u8; 128]; MAX_PARAMS],
     param_lens: [u8; MAX_PARAMS],
@@ -498,6 +499,7 @@ impl Shell {
         Self {
             vars: [[0; 128]; MAX_VARS],
             var_lens: [0; MAX_VARS],
+            var_exported: [false; MAX_VARS],
             var_count: 0,
             params: [[0; 128]; MAX_PARAMS],
             param_lens: [0; MAX_PARAMS],
@@ -555,10 +557,22 @@ impl Shell {
         append_str(&mut entry, &mut len, name);
         append_byte(&mut entry, &mut len, b'=');
         append_str(&mut entry, &mut len, value);
-        self.set_var_entry(&entry[..len]);
+        self.set_var_entry(&entry[..len], false);
     }
 
-    fn set_var_entry(&mut self, entry: &[u8]) {
+    fn set_var_exported(&mut self, name: &str, value: &str) {
+        if !valid_name(name.as_bytes()) {
+            return;
+        }
+        let mut entry = [0u8; 128];
+        let mut len = 0usize;
+        append_str(&mut entry, &mut len, name);
+        append_byte(&mut entry, &mut len, b'=');
+        append_str(&mut entry, &mut len, value);
+        self.set_var_entry(&entry[..len], true);
+    }
+
+    fn set_var_entry(&mut self, entry: &[u8], exported: bool) {
         let Some(eq) = entry.iter().position(|&b| b == b'=') else {
             return;
         };
@@ -571,6 +585,7 @@ impl Shell {
             self.vars[index] = [0; 128];
             self.vars[index][..stored].copy_from_slice(&entry[..stored]);
             self.var_lens[index] = stored as u8;
+            self.var_exported[index] = exported;
             return;
         }
         if (self.var_count as usize) < MAX_VARS {
@@ -578,12 +593,17 @@ impl Shell {
             self.vars[index] = [0; 128];
             self.vars[index][..stored].copy_from_slice(&entry[..stored]);
             self.var_lens[index] = stored as u8;
+            self.var_exported[index] = exported;
             self.var_count += 1;
         }
     }
 
     fn set_var_from_entry(&mut self, entry: &str) {
-        self.set_var_entry(entry.as_bytes());
+        self.set_var_entry(entry.as_bytes(), false);
+    }
+
+    fn set_var_from_entry_exported(&mut self, entry: &str) {
+        self.set_var_entry(entry.as_bytes(), true);
     }
 
     fn unset_var(&mut self, name: &str) {
@@ -593,6 +613,7 @@ impl Shell {
         for i in index..(self.var_count as usize - 1) {
             self.vars[i] = self.vars[i + 1];
             self.var_lens[i] = self.var_lens[i + 1];
+            self.var_exported[i] = self.var_exported[i + 1];
         }
         self.var_count -= 1;
     }
@@ -1598,7 +1619,7 @@ fn restore_assignments(shell: &mut Shell, cmd: &SimpleCommand, saved: &SavedAssi
         let name = &entry[..eq];
         if saved.existed[slot] {
             let old = &saved.old_entries[slot];
-            shell.set_var_entry(&old.entry[..old.len as usize]);
+            shell.set_var_entry(&old.entry[..old.len as usize], false);
         } else {
             shell.unset_var(name);
         }
@@ -1607,7 +1628,7 @@ fn restore_assignments(shell: &mut Shell, cmd: &SimpleCommand, saved: &SavedAssi
 
 fn apply_permanent_assignments(shell: &mut Shell, cmd: &SimpleCommand) {
     for assign in &cmd.assigns[..cmd.assign_count as usize] {
-        shell.set_var_entry(&assign.entry[..assign.len as usize]);
+        shell.set_var_entry(&assign.entry[..assign.len as usize], false);
     }
 }
 
@@ -1705,8 +1726,10 @@ fn env_refs<'a>(shell: &'a Shell, refs: &mut [&'a str]) -> usize {
         if count >= refs.len().saturating_sub(1) {
             break;
         }
-        refs[count] = bytes_to_str(&shell.vars[index][..shell.var_lens[index] as usize]);
-        count += 1;
+        if shell.var_exported[index] {
+            refs[count] = bytes_to_str(&shell.vars[index][..shell.var_lens[index] as usize]);
+            count += 1;
+        }
     }
     if shell.var_index("PATH").is_none() && count < refs.len().saturating_sub(1) {
         refs[count] = "PATH=/bin";
@@ -1977,10 +2000,12 @@ fn run_builtin_pure(shell: &mut Shell, cmd: &SimpleCommand) -> i32 {
         "export" => {
             if args.len() == 1 {
                 for index in 0..shell.var_count as usize {
-                    let entry = bytes_to_str(&shell.vars[index][..shell.var_lens[index] as usize]);
-                    print("export ");
-                    print(entry);
-                    print("\n");
+                    if shell.var_exported[index] {
+                        let entry = bytes_to_str(&shell.vars[index][..shell.var_lens[index] as usize]);
+                        print("export ");
+                        print(entry);
+                        print("\n");
+                    }
                 }
                 return 0;
             }
@@ -1998,16 +2023,18 @@ fn run_builtin_pure(shell: &mut Shell, cmd: &SimpleCommand) -> i32 {
                         let mut value_buf = [0u8; 128];
                         let vcount = value.len().min(127);
                         value_buf[..vcount].copy_from_slice(&value.as_bytes()[..vcount]);
-                        shell.set_var(name_text, bytes_to_str(&value_buf[..vcount]));
+                        shell.set_var_exported(name_text, bytes_to_str(&value_buf[..vcount]));
                     } else {
                         status = 2;
                     }
                 } else if valid_name(arg.as_bytes()) {
-                    if shell.get_var(arg).is_none() {
+                    if let Some(var_index) = shell.var_index(arg) {
+                        shell.var_exported[var_index] = true;
+                    } else if shell.get_var(arg).is_none() {
                         let mut name_buf = [0u8; 64];
                         let count = arg.len().min(63);
                         name_buf[..count].copy_from_slice(&arg.as_bytes()[..count]);
-                        shell.set_var(bytes_to_str(&name_buf[..count]), "");
+                        shell.set_var_exported(bytes_to_str(&name_buf[..count]), "");
                     }
                 } else {
                     status = 2;
@@ -3507,7 +3534,7 @@ fn init_shell(argc: u64, argv: *const *const u8, envp: *const *const u8) -> Shel
         if entry.is_empty() {
             break;
         }
-        shell.set_var_from_entry(entry);
+        shell.set_var_from_entry_exported(entry);
     }
     shell.set_params_from_argv(argc, argv, 1);
     let mut cwd = [0u8; 256];
