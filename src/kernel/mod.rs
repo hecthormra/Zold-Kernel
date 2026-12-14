@@ -41,6 +41,15 @@ pub fn boot(magic: u32, info_ptr: u32) -> ! {
         boot_data.mem_upper_kib,
         boot_data.region_count
     );
+    if let Some(&(start, end)) = boot_data.module_ranges().first() {
+        let len = end.saturating_sub(start);
+        println!(
+            "[boot] initramfs module: phys={:#010x}..{:#010x} ({} bytes)",
+            start, end, len
+        );
+    } else {
+        println!("[boot] initramfs module: <none>");
+    }
 
     let mut available_bytes = 0u64;
     for region in boot_data.memory_regions() {
@@ -122,9 +131,34 @@ pub fn boot(magic: u32, info_ptr: u32) -> ! {
         }
     }
 
-    let files = crate::fs::initramfs::init()
-        .unwrap_or_else(|error| panic!("initramfs parse failed: {:?}", error));
-    println!("[fs] initramfs ready: {} regular files", files);
+    // Prefer the Multiboot2 initramfs module (real boot path).  Fall back
+    // to an embedded image only when the kernel was built with
+    // `--cfg embedded_initramfs` (debug/tests); production boots must ship
+    // the initramfs as a separate module.
+    let files = if let Some(&(start, end)) = boot_data.module_ranges().first() {
+        if end <= start {
+            panic!("initramfs module has invalid range {:#x}..{:#x}", start, end);
+        }
+        let len = (end - start) as usize;
+        // SAFETY: the module range comes from the bootloader, was reserved in
+        // the frame allocator, and remains direct-mapped for the kernel lifetime.
+        let bytes: &'static [u8] =
+            unsafe { core::slice::from_raw_parts(crate::boot::phys_to_virt(start) as *const u8, len) };
+        crate::fs::initramfs::init_from_module(bytes)
+            .unwrap_or_else(|error| panic!("initramfs module parse failed: {:?}", error))
+    } else {
+        crate::fs::initramfs::init().unwrap_or_else(|error| {
+            panic!(
+                "no initramfs module and no embedded image (cfg embedded_initramfs not set): {:?}",
+                error
+            )
+        })
+    };
+    println!(
+        "[fs] initramfs ready: {} regular files ({})",
+        files,
+        crate::fs::initramfs::source_name()
+    );
 
     match crate::fs::root::mount() {
         Ok(info) => println!(

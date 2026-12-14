@@ -140,6 +140,8 @@ rm -rf "$TMP"
 
 if grep -q "zold-shell-marker" "$LOG" \
     && grep -q "all 5 self-tests passed" "$LOG" \
+    && grep -q "\[boot\] initramfs module: phys=" "$LOG" \
+    && grep -q "\[fs\] initramfs ready: .* (module)" "$LOG" \
     && grep -q "stage 4 alive" "$LOG" \
     && grep -q "\[user\] hello from ring 3" "$LOG" \
     && grep -q "\[user\] all compatibility checks passed" "$LOG" \

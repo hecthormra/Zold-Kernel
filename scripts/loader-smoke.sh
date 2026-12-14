@@ -33,6 +33,8 @@ fi
 # The kernel prints `loader=<name>` from the Multiboot2 bootloader-name
 # tag; ours must name zold-loader, proving GRUB was not involved.
 if grep -q "loader=zold-loader" "$LOG" \
+    && grep -q "\[boot\] initramfs module: phys=" "$LOG" \
+    && grep -q "\[fs\] initramfs ready: .* (module)" "$LOG" \
     && grep -q "stage 4 alive" "$LOG" \
     && grep -q "\[kinit\] startup complete" "$LOG" \
     && grep -q "\[user\] hello from ring 3" "$LOG" \

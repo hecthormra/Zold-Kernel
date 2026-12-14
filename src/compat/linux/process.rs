@@ -501,6 +501,8 @@ pub fn run(path: &str, args: &[&str]) -> Result<i32, ProcessError> {
 /// Load and execute `path` with `args` and `envp` (each `"KEY=value"`).
 pub fn run_with_env(path: &str, args: &[&str], envp: &[&str]) -> Result<i32, ProcessError> {
     if !initramfs::is_ready() {
+        // Late/standalone use: only works when the kernel was built with an
+        // embedded image.  Normal boots load the initramfs module earlier.
         initramfs::init().map_err(|_| ProcessError::InvalidExecutable)?;
     }
     reset_tables();

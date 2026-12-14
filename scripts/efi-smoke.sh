@@ -72,6 +72,8 @@ fi
 
 if grep -q "zold-loader-efi" "$LOG" \
     && grep -q "loader=zold-loader-efi" "$LOG" \
+    && grep -q "\[boot\] initramfs module: phys=" "$LOG" \
+    && grep -q "\[fs\] initramfs ready: .* (module)" "$LOG" \
     && grep -q "\[video\] framebuffer" "$LOG" \
     && grep -q "stage 4 alive" "$LOG" \
     && grep -q "\[kinit\] startup complete" "$LOG" \

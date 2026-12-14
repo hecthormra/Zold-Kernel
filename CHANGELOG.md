@@ -6,6 +6,15 @@ All notable changes to Zold-Kernel are documented here.
 
 ### Added
 
+- Initramfs loaded as a separate Multiboot2 module (0.5.0 step): the kernel
+  no longer embeds `initramfs.tar` by default.  It takes the bootloader
+  module (module range reserved in the frame allocator at boot), logs the
+  module physical address/size and the initramfs source (`module`), and
+  panics with a clear message when no module is present unless built with
+  `--cfg embedded_initramfs` (debug/test fallback).  `grub.cfg` uses
+  `module2`, the BIOS/UEFI ISO scripts package `initramfs.tar`, and the
+  GRUB/zold-loader/EFI smokes assert the module log lines.
+
 - Real memory protection (0.2.0): the trampoline's 2 MiB huge-page direct
   map is demoted to 4 KiB page tables once the heap is up
   (`paging::demote_huge_direct_map`, 2048 tables), and the kernel image is

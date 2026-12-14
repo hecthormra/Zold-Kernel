@@ -70,21 +70,14 @@ below are ordered so that each one builds on a tested foundation.
 - [x] Writable UFS2 root filesystem on a 16 MiB in-RAM disk, seeded from the
       initramfs at boot (`src/fs/ufs2.rs`, `src/fs/root.rs`); mount failure is
       fatal, the initramfs fallback exists only before mount/in host tests
-- [ ] Load the initramfs as a separate module instead of embedding it in the
-      kernel image (plan):
-      1. Kernel: prefer the Multiboot2 module (`BootData` already parses it;
-         the EFI loader already hands off `\INITRD.TAR` as a module) and fall
-         back to the embedded archive only when no module is present
-         (host tests keep the embedded path via `include_bytes!` cfg).
-      2. `fs::initramfs::init` takes the module bytes when present; the UFS2
-         seed and the read-only facade consume whichever archive won.
-      3. Build: `scripts/build.sh` stops embedding `build/initramfs.tar`
-         (`option_env!`/cfg-gated include), shrinking the kernel ELF well
-         below the 0x400000 loader line the linker ASSERT guards.
-      4. Every boot path must deliver the module: GRUB (`module` directive
-         in grub.cfg), zold-loader (already packs it after the kernel),
-         zold-loader-efi (already hands it off).  Smoke tests must cover a
-         module-only boot (kernel built without the embedded archive).
+- [x] Load the initramfs as a separate Multiboot2 module instead of
+      embedding it in the kernel image.  The kernel prefers the module
+      (logged as `[boot] initramfs module: phys=.. size=..`) and panics with
+      a clear message when no module is present and the kernel was not built
+      with `--cfg embedded_initramfs` (debug/test fallback only).  GRUB
+      (`module2` in `grub.cfg`), `zold-loader` and `zold-loader-efi` all
+      deliver the module, and the ISO scripts package `initramfs.tar`; the
+      GRUB/loader/EFI smokes assert the module log line.
 
 ## 0.6.0 — ZoldOS userspace
 

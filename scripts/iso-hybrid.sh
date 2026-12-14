@@ -39,6 +39,7 @@ rm -rf "$STAGE"
 mkdir -p "$STAGE/boot/grub/i386-pc" "$STAGE/boot/grub/fonts"
 cp "$ROOT/boot/grub/grub.cfg" "$STAGE/boot/grub/grub.cfg"
 cp "$BUILD/zold-kernel" "$STAGE/boot/zold-kernel"
+cp "$BUILD/initramfs.tar" "$STAGE/boot/initramfs.tar"
 cp "$ELTORITO" "$STAGE/boot/grub/i386-pc/eltorito.img"
 cp "$BUILD/esp.img" "$STAGE/boot/efi.img"
 # GRUB modules and unicode font (~15 MiB; this is a development image).

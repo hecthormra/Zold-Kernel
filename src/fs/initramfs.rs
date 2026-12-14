@@ -1,8 +1,10 @@
-//! Embedded initramfs.
+//! Initramfs (boot module).
 //!
-//! `scripts/initramfs.sh` packs `build/initramfs` into a USTAR archive before
-//! the kernel is compiled.  The archive lives in `.rodata` and is parsed once
-//! after the heap is available.
+//! The kernel prefers a Multiboot2 module containing a USTAR archive (the
+//! real boot path for GRUB, `zold-loader` and `zold-loader-efi`).  As a
+//! fallback — mainly for host tests or explicit debug builds — the archive
+//! can be embedded in the kernel image with `--cfg embedded_initramfs`
+//! (which requires `build/initramfs.tar` at compile time).
 
 use super::tar::{self, TarError};
 use crate::sync::SpinLock;
@@ -10,11 +12,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-// The host build scripts create the archive before invoking cargo.  Host unit
-// tests do not need it, so they compile with an empty image.
-#[cfg(not(test))]
+#[cfg(all(not(test), embedded_initramfs))]
 static IMAGE: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/build/initramfs.tar"));
-#[cfg(test)]
+#[cfg(any(test, not(embedded_initramfs)))]
 static IMAGE: &[u8] = &[];
 
 pub struct File {
@@ -26,13 +26,31 @@ pub struct File {
 static FILES: SpinLock<Vec<File>> = SpinLock::new(Vec::new());
 static ENTRIES: SpinLock<Vec<tar::Entry<'static>>> = SpinLock::new(Vec::new());
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
+static SOURCE: SpinLock<&'static str> = SpinLock::new("none");
 
 pub fn init() -> Result<usize, TarError> {
     if INITIALIZED.load(Ordering::Acquire) {
         return Ok(FILES.lock().len());
     }
+    if IMAGE.is_empty() {
+        #[cfg(test)]
+        {
+            return init_from_slice(IMAGE, "embedded-empty");
+        }
+        #[cfg(not(test))]
+        {
+            return Err(TarError::Truncated);
+        }
+    }
+    init_from_slice(IMAGE, "embedded")
+}
 
-    let entries = tar::parse(IMAGE)?;
+pub fn init_from_slice(source: &'static [u8], source_name: &'static str) -> Result<usize, TarError> {
+    if INITIALIZED.load(Ordering::Acquire) {
+        return Ok(FILES.lock().len());
+    }
+
+    let entries = tar::parse(source)?;
     let mut files = FILES.lock();
     files.clear();
     for entry in &entries {
@@ -47,8 +65,17 @@ pub fn init() -> Result<usize, TarError> {
     }
     *ENTRIES.lock() = entries;
     let count = files.len();
+    *SOURCE.lock() = source_name;
     INITIALIZED.store(true, Ordering::Release);
     Ok(count)
+}
+
+pub fn source_name() -> &'static str {
+    *SOURCE.lock()
+}
+
+pub fn init_from_module(bytes: &'static [u8]) -> Result<usize, TarError> {
+    init_from_slice(bytes, "module")
 }
 
 /// Snapshot of the parsed archive, including directories.

@@ -48,8 +48,12 @@ pub fn mount() -> Result<MountInfo, MountError> {
         return Err(MountError::AlreadyMounted);
     }
 
+    // The seed comes from the parsed initramfs (loaded from the
+    // Multiboot2 module by the boot sequence).  Do not attempt a fallback
+    // here: without a module that would mean "no seed", and an embedded
+    // fallback would re-introduce the old boot coupling.
     if !initramfs::is_ready() {
-        initramfs::init().map_err(|_| MountError::Format(UfsError::Invalid))?;
+        return Err(MountError::Format(UfsError::Invalid));
     }
 
     let frames = DISK_BYTES / FRAME_SIZE as usize;

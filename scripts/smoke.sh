@@ -29,6 +29,8 @@ if [ "$status" -ne 0 ] && [ "$status" -ne 124 ]; then
 fi
 
 if grep -qE '\[boot\] stage [0-9]+ alive' "$LOG" \
+    && grep -q "\[boot\] initramfs module: phys=" "$LOG" \
+    && grep -q "\[fs\] initramfs ready: .* (module)" "$LOG" \
     && grep -q "\[compat\] linux x86_64 syscall ABI ready" "$LOG" \
     && grep -q "\[user\] all compatibility checks passed" "$LOG"; then
     echo "smoke: PASS"
