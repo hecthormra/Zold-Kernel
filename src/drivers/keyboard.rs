@@ -17,56 +17,86 @@ const PS2_WRITE_TO_DEVICE: u8 = 0xD4;
 const PS2_ENABLE_DEVICE: u8 = 0xF4;
 
 /// Wait until the PS/2 controller input buffer is empty (ready to accept a
-/// command byte).
-fn wait_input_empty() {
-    for _ in 0..100_000 {
+/// command byte).  Returns false if the timeout expires.
+fn wait_input_empty() -> bool {
+    for _ in 0..10_000 {
         let status = unsafe { inb(STATUS_PORT) };
         if status & 0x02 == 0 {
-            return;
+            return true;
         }
     }
+    false
 }
 
 /// Wait until the PS/2 controller output buffer is full (data available).
-fn wait_output_full() {
-    for _ in 0..100_000 {
+/// Returns false if the timeout expires.
+fn wait_output_full() -> bool {
+    for _ in 0..10_000 {
         let status = unsafe { inb(STATUS_PORT) };
         if status & 0x01 != 0 {
-            return;
+            return true;
         }
     }
+    false
 }
 
 /// Send one command byte to the PS/2 controller (via port 0x64).
+/// Returns false if the device does not acknowledge within the timeout.
 fn controller_cmd(byte: u8) -> bool {
-    wait_input_empty();
+    if !wait_input_empty() {
+        return false;
+    }
     // SAFETY: talking to the PS/2 controller is safe during early boot; only
     // the keyboard driver uses these ports.
     unsafe { outb(STATUS_PORT, byte) };
-    wait_output_full();
+    if !wait_output_full() {
+        return false;
+    }
     let response = unsafe { inb(DATA_PORT) };
     response == PS2_ACK
 }
 
 /// Send one data byte to the currently selected PS/2 device (via port 0x60),
 /// preceded by the 0xD4 "write to device" controller command.
+/// Returns false if the device does not acknowledge within the timeout.
 fn device_cmd(byte: u8) -> bool {
-    wait_input_empty();
+    if !wait_input_empty() {
+        return false;
+    }
     // SAFETY: talking to the PS/2 controller is safe during early boot.
     unsafe { outb(STATUS_PORT, PS2_WRITE_TO_DEVICE) };
-    wait_input_empty();
+    if !wait_input_empty() {
+        return false;
+    }
     unsafe { outb(DATA_PORT, byte) };
-    wait_output_full();
+    if !wait_output_full() {
+        return false;
+    }
     let response = unsafe { inb(DATA_PORT) };
     response == PS2_ACK
 }
 
+/// Probe whether a PS/2 keyboard is present by sending a harmless command
+/// (get scan code set) and checking for ACK.  Returns true when the device
+/// responds.
+fn probe_keyboard() -> bool {
+    if !controller_cmd(PS2_SET_SCANCODE) {
+        return false;
+    }
+    device_cmd(PS2_SET_SCANCODE_SET1)
+}
+
 /// Initialise the PS/2 keyboard: switch it to scan code set 1 (the set this
 /// driver decodes) and enable it so it generates IRQ1 interrupts.
+///
+/// Never panics or hangs: if no PS/2 keyboard responds, we simply skip
+/// initialisation so boot can continue without a keyboard (serial console
+/// still works).
 pub fn init() {
-    // Set scan code set 1 on the keyboard device.
-    let _ = controller_cmd(PS2_SET_SCANCODE);
-    let _ = device_cmd(PS2_SET_SCANCODE_SET1);
+    // Probe first: bail out silently if no PS/2 keyboard responds.
+    if !probe_keyboard() {
+        return;
+    }
     // Enable scanning.
     let _ = device_cmd(PS2_ENABLE_DEVICE);
 }
