@@ -14,23 +14,36 @@ ENTRY(_start32)
 KERNEL_VMA = 0xFFFF800000000000;
 KERNEL_LMA = 0x110000;
 
+PHDRS
+{
+    boot_text PT_LOAD FLAGS(5) ;  /* R + X */
+    boot_data PT_LOAD FLAGS(6) ;  /* R + W */
+    kernel_text PT_LOAD FLAGS(5) ; /* R + X */
+    kernel_rodata PT_LOAD FLAGS(4) ; /* R */
+    kernel_data PT_LOAD FLAGS(6) ; /* R + W */
+}
+
 SECTIONS
 {
     . = 1M;
-    .boot : ALIGN(4K)
+    .boot.text : ALIGN(4K)
     {
         KEEP(*(.multiboot))
         *(.boot.text)
         *(.boot.rodata)
         __boot_rx_end = .;
-        /* The writable boot objects (page tables, boot stack) start on a
-         * fresh page so the code page above can be mapped read-only. */
-        . = ALIGN(4K);
+    } :boot_text
+
+    /* The writable boot objects (page tables, boot stack) start on a
+     * fresh page so the code page above can be mapped read-only. */
+    . = ALIGN(4K);
+    .boot.data : ALIGN(4K)
+    {
         __boot_rw_start = .;
         *(.boot.data)
         *(.boot.bss)
-    }
-    __boot_start = ADDR(.boot);
+    } :boot_data
+    __boot_start = ADDR(.boot.text);
     __boot_end = .;
 
     . = KERNEL_VMA + KERNEL_LMA;
@@ -42,7 +55,7 @@ SECTIONS
         *(.text .text.*)
         *(.ltext .ltext.*)
         __kernel_text_end = .;
-    }
+    } :kernel_text
 
     /* One unmapped guard page between the executable text and the
      * read-only data: the W^X split in `memory::protect_kernel_image`
@@ -56,7 +69,7 @@ SECTIONS
         *(.rodata .rodata.*)
         *(.lrodata .lrodata.*)
         __kernel_rodata_end = .;
-    }
+    } :kernel_rodata
 
     /* Guard page between read-only data and writable data. */
     . = ALIGN(4K) + 4K;
@@ -66,7 +79,7 @@ SECTIONS
         __kernel_data_start = .;
         *(.data .data.*)
         *(.ldata .ldata.*)
-    }
+    } :kernel_data
 
     .bss : AT(ADDR(.bss) - KERNEL_VMA)
     {
@@ -75,7 +88,7 @@ SECTIONS
         *(.lbss .lbss.*)
         *(COMMON)
         __bss_end = .;
-    }
+    } :kernel_data
 
     /* Trailing guard page after .bss (part of the reserved kernel image,
      * so the frame allocator never hands it out, but left unmapped). */

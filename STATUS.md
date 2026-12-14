@@ -14,11 +14,14 @@ Current version: 0.1.0 (Cargo.toml)
 
 ### Build
 ```
-./scripts/build.sh   ->  build/zold-kernel   (OK, one benign RWX linker warning)
+./scripts/build.sh   ->  build/zold-kernel   (OK, no linker warnings)
 ```
 The kernel compiles cleanly as a freestanding ELF (`x86_64-unknown-linux-gnu`,
-`ld.bfd`, custom linker script, higher-half direct map, W^X sections). The
-initramfs is built by `scripts/user-build.sh` into `build/initramfs.tar`.
+`ld.bfd`, custom linker script with separate RX/RW PHDRs, higher-half direct
+map, W^X sections). The RWX LOAD segment warning was eliminated by splitting
+`.boot` into `.boot.text` (R+X) and `.boot.data`/`.boot.bss` (R+W) PHDRs in
+`linker.ld`. The initramfs is built by `scripts/user-build.sh` into
+`build/initramfs.tar`.
 The hybrid BIOS+UEFI ISO (`build/zold.iso`) builds successfully with both
 El Torito BIOS and UEFI boot images.
 
@@ -177,7 +180,7 @@ backed by implemented source:
 12. **Per-process CR3 switching** is future work (user pages share kernel
     address space).
 
-13. Linker warning: one LOAD segment has RWX permissions (hardening candidate).
+13. (resolved) Linker RWX warning eliminated via separate PHDRs in `linker.ld`.
 
 ## Plan
 
@@ -189,7 +192,7 @@ backed by implemented source:
 - [ ] Fix hybrid ISO UEFI boot image (efi-smoke, usb-smoke)
 
 ### Phase 2 — Hardening (low risk, high value)
-- [ ] Eliminate RWX LOAD segment warning in `linker.ld`
+- [x] Eliminate RWX LOAD segment warning in `linker.ld` (separate RX/RW PHDRs)
 - [ ] Add user-stack guard pages
 - [ ] Add per-process CR3 switching / address spaces
 
