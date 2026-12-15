@@ -24,7 +24,7 @@ export RUSTFLAGS="-C panic=abort \
 
 cargo build --release --manifest-path "$USER_DIR/Cargo.toml" --target "$TARGET"
 
-for prog in hello echo cat ls pwd true false ksh kinit mkdir rm touch grep tar sed test \
+for prog in hello echo cat cp ls pwd true false ksh kinit mkdir rm touch grep tar sed test \
     basename dirname head wc uname stty df uptime ps login ztest id chmod chown; do
     cp "$CARGO_TARGET_DIR/$TARGET/release/$prog" "$IMAGE/bin/$prog"
     # Stripping keeps the archive small while the initramfs is still embedded

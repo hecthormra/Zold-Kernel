@@ -22,7 +22,7 @@
 use zoldrt::*;
 
 const MAX_WORD: usize = 96;
-const MAX_TOKENS: usize = 160;
+const MAX_TOKENS: usize = 1024;
 const MAX_COMMAND: usize = 8192;
 const MAX_LINE: usize = 512;
 const MAX_ARGS: usize = 64;
@@ -81,11 +81,28 @@ impl Token {
     }
 }
 
-fn push_token(out: &mut [Token], count: &mut usize, token: Token) {
+fn push_token(out: &mut [Token], count: &mut usize, token: Token) -> bool {
     if *count < out.len() {
         out[*count] = token;
         *count += 1;
+        true
+    } else {
+        false
     }
+}
+
+/// Append a token during lexing; on overflow, report it once and stop the
+/// lexer instead of silently truncating the block (which used to surface
+/// later as a misleading "if without fi").
+macro_rules! emit_token {
+    ($out:expr, $count:expr, $token:expr) => {
+        if !push_token($out, $count, $token) {
+            eprint("ksh: too many tokens in one command block (limit ");
+            eprint("1024");
+            eprint("); refusing to parse a truncated block\n");
+            return usize::MAX;
+        }
+    };
 }
 
 fn token_append(token: &mut Token, byte: u8) {
@@ -102,7 +119,7 @@ fn lex(input: &[u8], out: &mut [Token]) -> usize {
     while i < input.len() && count < out.len() {
         let b = input[i];
         if b == b'\n' {
-            push_token(out, &mut count, Token { kind: TokenKind::Sep, ..Token::EMPTY });
+            emit_token!(out, &mut count, Token { kind: TokenKind::Sep, ..Token::EMPTY });
             i += 1;
             continue;
         }
@@ -118,56 +135,56 @@ fn lex(input: &[u8], out: &mut [Token]) -> usize {
         }
         if b == b';' {
             if i + 1 < input.len() && input[i + 1] == b';' {
-                push_token(out, &mut count, Token { kind: TokenKind::DoubleSemi, ..Token::EMPTY });
+                emit_token!(out, &mut count, Token { kind: TokenKind::DoubleSemi, ..Token::EMPTY });
                 i += 2;
             } else {
-                push_token(out, &mut count, Token { kind: TokenKind::Sep, ..Token::EMPTY });
+                emit_token!(out, &mut count, Token { kind: TokenKind::Sep, ..Token::EMPTY });
                 i += 1;
             }
             continue;
         }
         if b == b'|' {
             if i + 1 < input.len() && input[i + 1] == b'|' {
-                push_token(out, &mut count, Token { kind: TokenKind::OrIf, ..Token::EMPTY });
+                emit_token!(out, &mut count, Token { kind: TokenKind::OrIf, ..Token::EMPTY });
                 i += 2;
             } else {
-                push_token(out, &mut count, Token { kind: TokenKind::Pipe, ..Token::EMPTY });
+                emit_token!(out, &mut count, Token { kind: TokenKind::Pipe, ..Token::EMPTY });
                 i += 1;
             }
             continue;
         }
         if b == b'&' {
             if i + 1 < input.len() && input[i + 1] == b'&' {
-                push_token(out, &mut count, Token { kind: TokenKind::AndIf, ..Token::EMPTY });
+                emit_token!(out, &mut count, Token { kind: TokenKind::AndIf, ..Token::EMPTY });
                 i += 2;
             } else {
-                push_token(out, &mut count, Token { kind: TokenKind::Amp, ..Token::EMPTY });
+                emit_token!(out, &mut count, Token { kind: TokenKind::Amp, ..Token::EMPTY });
                 i += 1;
             }
             continue;
         }
         if b == b'<' {
-            push_token(out, &mut count, Token { kind: TokenKind::Less, ..Token::EMPTY });
+            emit_token!(out, &mut count, Token { kind: TokenKind::Less, ..Token::EMPTY });
             i += 1;
             continue;
         }
         if b == b'>' {
             if i + 1 < input.len() && input[i + 1] == b'>' {
-                push_token(out, &mut count, Token { kind: TokenKind::DGreat, ..Token::EMPTY });
+                emit_token!(out, &mut count, Token { kind: TokenKind::DGreat, ..Token::EMPTY });
                 i += 2;
             } else {
-                push_token(out, &mut count, Token { kind: TokenKind::Great, ..Token::EMPTY });
+                emit_token!(out, &mut count, Token { kind: TokenKind::Great, ..Token::EMPTY });
                 i += 1;
             }
             continue;
         }
         if b == b'(' {
-            push_token(out, &mut count, Token { kind: TokenKind::LParen, ..Token::EMPTY });
+            emit_token!(out, &mut count, Token { kind: TokenKind::LParen, ..Token::EMPTY });
             i += 1;
             continue;
         }
         if b == b')' {
-            push_token(out, &mut count, Token { kind: TokenKind::RParen, ..Token::EMPTY });
+            emit_token!(out, &mut count, Token { kind: TokenKind::RParen, ..Token::EMPTY });
             i += 1;
             continue;
         }
@@ -182,11 +199,7 @@ fn lex(input: &[u8], out: &mut [Token]) -> usize {
                 for &d in &input[i..j] {
                     fd = fd.saturating_mul(10).saturating_add((d - b'0') as u16);
                 }
-                push_token(
-                    out,
-                    &mut count,
-                    Token { kind: TokenKind::IoNumber, fd: fd.min(255) as u8, ..Token::EMPTY },
-                );
+                emit_token!(out, &mut count, Token { kind: TokenKind::IoNumber, fd: fd.min(255) as u8, ..Token::EMPTY });
                 i = j;
                 continue;
             }
@@ -288,7 +301,7 @@ fn lex(input: &[u8], out: &mut [Token]) -> usize {
             token_append(&mut token, c);
             i += 1;
         }
-        push_token(out, &mut count, token);
+        emit_token!(out, &mut count, token);
     }
     count
 }
@@ -573,12 +586,19 @@ impl Shell {
     }
 
     fn set_var_entry(&mut self, entry: &[u8], exported: bool) {
+        // Overflow of the variable table is reported by the caller-facing
+        // wrappers below (and once per environment import), not here.
+        let _ = self.set_var_entry_inner(entry, exported, true);
+    }
+
+    /// Returns false when the table is full and the variable was dropped.
+    fn set_var_entry_inner(&mut self, entry: &[u8], exported: bool, warn: bool) -> bool {
         let Some(eq) = entry.iter().position(|&b| b == b'=') else {
-            return;
+            return false;
         };
         let name = bytes_to_str(&entry[..eq]);
         if !valid_name(name.as_bytes()) {
-            return;
+            return false;
         }
         let stored = entry.len().min(127);
         if let Some(index) = self.var_index(name) {
@@ -586,7 +606,7 @@ impl Shell {
             self.vars[index][..stored].copy_from_slice(&entry[..stored]);
             self.var_lens[index] = stored as u8;
             self.var_exported[index] = exported;
-            return;
+            return true;
         }
         if (self.var_count as usize) < MAX_VARS {
             let index = self.var_count as usize;
@@ -595,6 +615,17 @@ impl Shell {
             self.var_lens[index] = stored as u8;
             self.var_exported[index] = exported;
             self.var_count += 1;
+            true
+        } else {
+            // Never drop a variable silently: an inherited environment with
+            // more entries than the table holds (common on dev machines)
+            // used to lose variables with no warning at all.
+            if warn {
+                eprint("ksh: warning: too many shell variables (limit 64), ignoring '");
+                eprint(name);
+                eprint("'\n");
+            }
+            false
         }
     }
 
@@ -2420,6 +2451,13 @@ impl<'a> Parser<'a> {
         let mut stage_start = self.pos;
         let mut index = self.pos;
         let mut syntax = false;
+        // A `&` immediately after `>`/`<` (optionally preceded by an fd
+        // number, as in `2>&1`) is not the background operator: it is part
+        // of the redirection and is consumed by parse_stage as a dup/close
+        // target.  Track that state here so the pipeline scanner does not
+        // cut the command in half at the `&` (which used to break `>&2` and
+        // `2>&1` in scripts such as kpkg's own error messages).
+        let mut expect_redir_target = false;
         while index < self.tokens.len() {
             match self.tokens[index].kind {
                 TokenKind::Pipe => {
@@ -2431,16 +2469,38 @@ impl<'a> Parser<'a> {
                     }
                     index += 1;
                     stage_start = index;
+                    expect_redir_target = false;
                     if index >= self.tokens.len() {
                         syntax = true;
                     }
                 }
+                TokenKind::IoNumber => {
+                    expect_redir_target = true;
+                    index += 1;
+                }
+                TokenKind::Less | TokenKind::Great | TokenKind::DGreat => {
+                    expect_redir_target = true;
+                    index += 1;
+                }
                 TokenKind::Sep
                 | TokenKind::AndIf
                 | TokenKind::OrIf
-                | TokenKind::Amp
                 | TokenKind::DoubleSemi => break,
-                _ => index += 1,
+                TokenKind::Amp => {
+                    if expect_redir_target {
+                        // Duplication/close target of the redirection we
+                        // just saw (`>&2`, `2>&1`, `<&0`, `>&-`): belongs to
+                        // this stage; parse_stage consumes it and the fd
+                        // word that follows.
+                        index += 1;
+                        continue;
+                    }
+                    break;
+                }
+                _ => {
+                    expect_redir_target = false;
+                    index += 1;
+                }
             }
         }
         if !syntax {
@@ -3389,11 +3449,13 @@ fn command_complete(input: &[u8]) -> bool {
 
 /// Token tables for nested `execute_text` calls (source/eval/functions).
 ///
-/// A token table is ~16 KiB, so keeping one on the stack per nesting level
-/// overflowed the 64 KiB user stack as soon as a script used an `if` block.
-/// The shell is single-threaded, so one table per depth lives in static
-/// storage instead; forked children inherit a private copy of the depth.
-const MAX_EXEC_DEPTH: usize = 16;
+/// A token table is ~100 KiB at MAX_TOKENS, so keeping one on the stack per
+/// nesting level overflowed the 64 KiB user stack as soon as a script used
+/// an `if` block.  The shell is single-threaded, so one table per depth
+/// lives in static storage instead; forked children inherit a private copy
+/// of the depth.  Depth 4 covers source/eval nesting in practice while
+/// keeping the static tables near 400 KiB of BSS.
+const MAX_EXEC_DEPTH: usize = 4;
 static mut EXEC_TOKENS: [[Token; MAX_TOKENS]; MAX_EXEC_DEPTH] =
     [[Token::EMPTY; MAX_TOKENS]; MAX_EXEC_DEPTH];
 static mut EXEC_TOKEN_DEPTH: usize = 0;
@@ -3411,6 +3473,14 @@ fn execute_text(shell: &mut Shell, input: &[u8]) -> i32 {
         (depth, &mut EXEC_TOKENS[depth])
     };
     let count = lex(input, tokens);
+    if count == usize::MAX {
+        // lex() already reported the token overflow; refuse to parse the
+        // truncated prefix instead of failing later with a confusing error.
+        unsafe {
+            EXEC_TOKEN_DEPTH = depth;
+        }
+        return 2;
+    }
     let mut parser = Parser { tokens: &tokens[..count], pos: 0, shell };
     let status = parser.parse_list(&[], false, true);
     // SAFETY: we still own this depth slot; restoring it makes the table
@@ -3476,9 +3546,13 @@ fn run_fd(shell: &mut Shell, fd: i64, interactive: bool) -> i32 {
             break;
         };
         if len + line_len > MAX_COMMAND {
+            // Do not execute the accumulated partial block: parsing a
+            // truncated `if` body would only report a misleading
+            // "if without fi".  Clear it and fail the whole source unit.
             eprint("ksh: command too long\n");
             status = 2;
             shell.last_status = status;
+            len = 0;
             break;
         }
         command[len..len + line_len].copy_from_slice(&line[..line_len]);
@@ -3527,6 +3601,7 @@ fn init_shell(argc: u64, argv: *const *const u8, envp: *const *const u8) -> Shel
     shell.set_var("HOME", "/");
     shell.set_var("SHELL", "/bin/ksh");
     shell.set_program(get_arg(argv, 0).unwrap_or("/bin/ksh"));
+    let mut env_overflow_warned = false;
     for index in 0..MAX_VARS {
         let Some(entry) = get_env(envp, index) else {
             break;
@@ -3534,7 +3609,12 @@ fn init_shell(argc: u64, argv: *const *const u8, envp: *const *const u8) -> Shel
         if entry.is_empty() {
             break;
         }
-        shell.set_var_from_entry_exported(entry);
+        // Import silently; if the inherited environment has more entries
+        // than the table holds, warn exactly once instead of once per name.
+        if !shell.set_var_entry_inner(entry.as_bytes(), true, false) && !env_overflow_warned {
+            env_overflow_warned = true;
+            eprint("ksh: warning: inherited environment has more than 64 variables; extras ignored\n");
+        }
     }
     shell.set_params_from_argv(argc, argv, 1);
     let mut cwd = [0u8; 256];
