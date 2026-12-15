@@ -36,7 +36,9 @@
     .equ KERNEL_MIN_PHYS,   0x00100000
     .equ MAX_IMAGE_BYTES,   0x00F00000
     .equ MB2_MAGIC,         0x36D76289
+#ifndef CONFIG_LBA
     .equ CONFIG_LBA,        64
+#endif
 
 stage2_entry:
     movw $0x10, %ax

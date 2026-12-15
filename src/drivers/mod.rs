@@ -1,5 +1,6 @@
 //! Device drivers.
 
+pub mod ata;
 pub mod fb;
 pub mod font8x16;
 pub mod keyboard;

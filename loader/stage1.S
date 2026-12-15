@@ -3,6 +3,10 @@
  * Built by the host GNU assembler (`as --32`) and linked flat at 0x7C00.
  * SeaBIOS (or any legacy BIOS) loads this sector at 0x7C00 and jumps to it
  * in 16-bit real mode with DL = boot drive.  Stage 1:
+ *   (STAGE2_LBA / STAGE2_SECTORS select the stage 2 location/count.  The
+ *   defaults reproduce the standalone raw image (LBA 1, 63 sectors); the
+ *   in-guest installer overrides them for the hybrid GPT disk, where
+ *   stage 2 lives at LBA 34 after the GPT header/entries.)
  *   1. records the boot drive and enumerates RAM with int 15h E820 into a
  *      fixed buffer at physical 0x1000 (count at 0x0FFC),
  *   2. loads the 63-sector stage 2 from LBA 1 to physical 0x8000 using the
@@ -65,6 +69,12 @@ _start16:
     movw $0, %es:0x0FFE
 
     /* ---- Load stage 2 (LBA 1, 63 sectors -> 0800:0000 = phys 0x8000) - */
+#ifndef STAGE2_LBA
+    .equ STAGE2_LBA, 1
+#endif
+#ifndef STAGE2_SECTORS
+    .equ STAGE2_SECTORS, 63
+#endif
     movb boot_drive, %dl
     movw $dap, %si
     movb $0x42, %ah
@@ -81,10 +91,10 @@ _start16:
     movb %al, sectors_per_track
     incb %dh
     movb %dh, heads
-    movw $1, lba_now
+    movw $STAGE2_LBA, lba_now
     movw $0x0800, dest_seg
     movw $0, dest_off
-    movw $63, sectors_left
+    movw $STAGE2_SECTORS, sectors_left
 .L_chs_loop:
     /* destination ES:BX */
     movw dest_seg, %ax
@@ -123,7 +133,7 @@ _start16:
     jc .L_disk_error
     incw lba_now
     addw $512, dest_off
-    cmpw $63, sectors_left
+    cmpw $STAGE2_SECTORS, sectors_left
     je .L_chs_wrapped
 .L_chs_next:
     decw sectors_left
@@ -231,10 +241,10 @@ dest_off:
 dap:                            /* BIOS extended-read packet */
     .byte 0x10                  /* packet size */
     .byte 0                     /* reserved */
-    .word 63                    /* sectors to read */
+    .word STAGE2_SECTORS        /* sectors to read */
     .word 0x0000                /* buffer offset */
     .word 0x0800                /* buffer segment -> physical 0x8000 */
-    .quad 1                     /* starting LBA */
+    .quad STAGE2_LBA            /* starting LBA */
 
     .align 8
 gdt:

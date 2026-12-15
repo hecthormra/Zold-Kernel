@@ -52,5 +52,10 @@ cp "$BUILD/initramfs.tar" "$BUILD/esp-staging/INITRD.TAR"
 # the entry before BOOTX64.EFI runs.  The GPT pendrive image wraps the same ESP.
 python3 "$ROOT/scripts/make-esp.py" "$BUILD/esp-staging" "$BUILD/esp.img" 16
 
+# In-guest installer payloads (stage1/stage2 hybrid variants + BOOTX64.EFI).
+# Generated here because efi-build already owns the PE conversion; the
+# stage binaries come from the canonical loader sources.
+python3 "$ROOT/scripts/make-install-payloads.py" "$BUILD/install-payloads"
+
 echo "efi-loader: $BUILD/zold-loader-efi.efi"
 echo "esp:        $BUILD/esp.img"

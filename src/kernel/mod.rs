@@ -218,6 +218,11 @@ pub fn boot(magic: u32, info_ptr: u32) -> ! {
     // USB is unavailable and continues booting.
     drivers::usb::init();
 
+    // Probe the legacy IDE disk: the in-guest installer reaches it through
+    // /dev/hda|hdb.  Absence is fine (CD-ROMs and USB media have no ATA
+    // primary master) and never blocks the boot.
+    drivers::ata::init();
+
     // Hand off to the first kernel process: integrated self-tests and shell.
     bootstrap::run()
 }
