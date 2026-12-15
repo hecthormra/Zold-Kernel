@@ -1,4 +1,8 @@
 #!/bin/sh
-echo "zoldos-binutils: native binutils are not ported yet (see README.md)" >&2
-echo "zoldos-binutils: current host builds use GNU ld.bfd, which is not shipped in the image" >&2
-exit 1
+set -eu
+export CARGO_TARGET_DIR="$builddir/cargo"
+export RUSTFLAGS="-C panic=abort -C relocation-model=static -C linker=ld.bfd \
+    -C link-arg=-T$srcdir/user.ld -C link-arg=-static -C link-arg=-no-pie \
+    -C link-arg=-z -C link-arg=max-page-size=0x1000"
+cargo build --release --manifest-path "$srcdir/Cargo.toml" \
+    --target x86_64-unknown-linux-gnu --bin elftools

@@ -1,7 +1,7 @@
-# zold-binultils — assembler/linker tools (scaffold)
+# zold-binultils — binutils (requested spelling)
 
-Status: **scaffold.**  This is the package name as requested
-(`zold-binultils`); the earlier `zoldos-binutils` recipe reserves the same
-slot.  Host GNU `ld.bfd` links the current builds and there is intentionally
-no LLVM/LLD anywhere, but host binutils are a development dependency, not a
-ZoldOS package, and nothing is shipped in the image yet.
+Alias package for `zoldos-binutils`: it builds and installs the same
+native ELF inspection subset (`nm`/`readelf`/`objdump` from
+`user/src/bin/elftools.rs`).  The spelling `zold-binultils` is kept
+verbatim from the requested package list (`kports/PACKAGES.md`); both
+packages install identical binaries under `/bin`.

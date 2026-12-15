@@ -1,6 +1,6 @@
 pkgname=klibc
-pkgver=0.1.0
-pkgdesc="Musl port targeting the Zold Linux syscall ABI (scaffold)"
+pkgver=0.2.0
+pkgdesc="Minimal freestanding C library for ZoldOS (native subset)"
 arch=x86_64
 source=
 depends=

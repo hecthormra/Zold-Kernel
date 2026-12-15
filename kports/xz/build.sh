@@ -1,4 +1,8 @@
 #!/bin/sh
-echo "xz: not ported yet (see README.md)" >&2
-echo "xz: a native Rust implementation or a proven klibc build is required first" >&2
-exit 1
+set -eu
+export CARGO_TARGET_DIR="$builddir/cargo"
+export RUSTFLAGS="-C panic=abort -C relocation-model=static -C linker=ld.bfd \
+    -C link-arg=-T$srcdir/user.ld -C link-arg=-static -C link-arg=-no-pie \
+    -C link-arg=-z -C link-arg=max-page-size=0x1000"
+cargo build --release --manifest-path "$srcdir/Cargo.toml" \
+    --target x86_64-unknown-linux-gnu --bin xz

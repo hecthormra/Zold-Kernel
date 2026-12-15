@@ -1,0 +1,9 @@
+#!/bin/ksh
+# kash launcher: bash-flavoured personality on the native ksh engine.
+# The ksh binary selects flavor 2 from argv[0]; export it for children.
+SHELL_FLAVOR=kash
+export SHELL_FLAVOR
+if [ $# -eq 0 ]; then
+    exec -a kash /bin/ksh
+fi
+exec -a kash /bin/ksh "$@"

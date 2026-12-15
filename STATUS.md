@@ -1,6 +1,6 @@
 # Zold-Kernel — Status Report
 
-Generated: Mon Dec 14 2026
+Generated: Mon Dec 14 2026; updated Tue Dec 15 2026
 Project: ZoldOS bootstrap kernel (freestanding x86_64, Rust)
 Current version: 0.1.0 (Cargo.toml)
 
@@ -46,6 +46,8 @@ All vectors OK (host cross-check against crypt(3) via openssl/perl)
 | `scripts/shell-smoke.sh` | PASS | Shell commands, ksh, kpkg list in ring 3 |
 | `scripts/loader-smoke.sh` | PASS | Independent zold-loader BIOS MBR boot, ring 3 |
 | `scripts/kpkg-test.sh` | PASS | Host shell-script package manager fixture |
+| `scripts/ksh-test.sh` | PASS | ksh host (10 checks) + guest QEMU serial (`kpkg build` in ring 3) |
+| `scripts/guest-tools-test.sh` | PASS | Guest proof: kash/kzsh flavors, xz round-trip, nm/readelf/objdump |
 | `scripts/efi-smoke.sh` | FAIL | OVMF firmware found but ISO El Torito UEFI image not bootable (packaging, not kernel) |
 | `scripts/usb-smoke.sh` | FAIL | Depends on UEFI boot; same packaging issue |
 
@@ -132,6 +134,11 @@ backed by implemented source:
 | UFS2 writable root on in-RAM disk | Implemented + tested | `src/fs/ufs2.rs`, `src/fs/root.rs` |
 | Initramfs as separate Multiboot2 module | Implemented + tested | `src/kernel/mod.rs`, `scripts/iso-hybrid.sh` |
 | Native `ksh` shell + coreutils subset | Implemented + tested | `user/` |
+| `xz` subset (valid `.xz`, LZMA2 uncompressed chunks) | Implemented + tested | `user/src/bin/xz.rs`, `kports/xz/` (host interop + guest) |
+| ELF tools subset (`nm`/`readelf`/`objdump`) | Implemented + tested | `user/src/bin/elftools.rs`, `kports/zoldos-binutils/`, `kports/zold-binultils/` |
+| `klibc` minimal C runtime subset | Implemented + tested | `kports/klibc/src/` (hello proven in ring 3; not musl) |
+| `kash`/`kzsh` shell launchers (flavor via `SHELL_FLAVOR`/`exec -a`) | Implemented + tested | `kports/kash/`, `kports/kzsh/`, guest proof |
+| PS/2 keyboard (scan-code set 1, defensive init) | Implemented + tested | `src/drivers/keyboard.rs` (QEMU sendkey verified) |
 | Native `login` with SHA-512-crypt `/etc/shadow` | Implemented | `user/` |
 | `kpkg` shell-script package manager | Implemented + tested | `kports/kpkg/` |
 | Independent `zold-loader` BIOS bootloader | Implemented + tested | `loader/` (MBR + stage 2) |
@@ -182,6 +189,21 @@ backed by implemented source:
 
 13. (resolved) Linker RWX warning eliminated via separate PHDRs in `linker.ld`.
 
+14. **Package scaffolds that remain unimplemented by design** (fail loudly,
+    no fake payloads): `kcc`/`kcc++` (GCC port), `klibc-extensions`,
+    `rust-minimal`/`rust-runtime`/`zold-rust-kcc`/`zold-rust-lib-kcc`
+    (`rustc_codegen_gcc` bootstrap), `zold-kernel-modules` (no module
+    loader), `vim` (explicitly out of scope).  `xz`, `kash`, `kzsh`,
+    `zoldos-binutils`/`zold-binultils` and the `klibc` subset above are
+    now real implementations, not scaffolds.
+
+15. **Known subset limits:** `xz` emits/reads only LZMA2 *uncompressed*
+    chunks (compressed chunks are rejected with a clear error; block
+    headers with sizes are accepted); `objdump -d` is a hex dump, not a
+    disassembler; `klibc` is a minimal syscall/string subset, not musl;
+    no `/dev/null` node in the initramfs yet (redirections to it fail
+    with `cannot open for writing` in the guest).
+
 ## Plan
 
 ### Phase 1 — Verification (DONE)
@@ -189,7 +211,9 @@ backed by implemented source:
 - [x] Build kernel + ISO
 - [x] Run 43 unit tests + SHA-512-crypt vectors
 - [x] Run smoke.sh, shell-smoke.sh, loader-smoke.sh, kpkg-test.sh (all PASS)
-- [ ] Fix hybrid ISO UEFI boot image (efi-smoke, usb-smoke)
+- [x] Run ksh-test.sh (host + guest) and guest-tools-test.sh (all PASS)
+- [ ] Fix hybrid ISO UEFI boot image (efi-smoke, usb-smoke; stash
+      `WIP efi pendrive` holds the 8 MiB ESP + objcopy-strip experiment)
 
 ### Phase 2 — Hardening (low risk, high value)
 - [x] Eliminate RWX LOAD segment warning in `linker.ld` (separate RX/RW PHDRs)

@@ -561,6 +561,16 @@ impl Shell {
         Some(bytes_to_str(&entry[eq + 1..]))
     }
 
+    /// Shell flavor: 0 = ksh, 1 = kzsh, 2 = kash.  Set via the exported
+    /// `SHELL_FLAVOR` variable by the launcher wrappers (`kash`/`kzsh`).
+    fn flavor(&self) -> u8 {
+        match self.get_var("SHELL_FLAVOR") {
+            Some("kzsh") => 1,
+            Some("kash") => 2,
+            _ => 0,
+        }
+    }
+
     fn set_var(&mut self, name: &str, value: &str) {
         if !valid_name(name.as_bytes()) {
             return;
@@ -2795,6 +2805,65 @@ impl<'a> Parser<'a> {
         }
         let mut shifted = *cmd;
         shifted.args.shift_left();
+        // Support the subset needed by the kash/kzsh launchers:
+        //   exec -a NAME COMMAND [ARGS...]
+        // COMMAND is resolved normally, but argv[0] passed to it is NAME.
+        if shifted.args.len() >= 3 && shifted.args.text(0) == "-a" {
+            let argv0 = shifted.args.text(1);
+            // Resolve the real command first.
+            let mut resolved = shifted;
+            resolved.args.shift_left();
+            resolved.args.shift_left();
+            if let Some(status) = self.dispatch_nonexternal(&resolved, in_child) {
+                self.shell.should_exit = true;
+                self.shell.exit_status = status;
+                return status;
+            }
+            // Keep the executable path in text(0) for lookup, then replace
+            // it only for the execve argv vector.  exec_external_current
+            // derives both from args[0], so use a dedicated path here.
+            let command = resolved.args.text(0);
+            let mut path = [0u8; 256];
+            let mut plen = 0usize;
+            if command.contains('/') {
+                append_str(&mut path, &mut plen, command);
+            } else {
+                append_str(&mut path, &mut plen, "/bin/");
+                append_str(&mut path, &mut plen, command);
+            }
+            let path_text = bytes_to_str(&path[..plen]);
+            let mut argv_refs: [&str; MAX_ARGS + 1] = [""; MAX_ARGS + 1];
+            argv_refs[0] = argv0;
+            for index in 1..resolved.args.len() {
+                let target = index;
+                if target < argv_refs.len() {
+                    argv_refs[target] = resolved.args.text(index);
+                }
+            }
+            let mut env_holder: [&str; MAX_VARS + 1] = [""; MAX_VARS + 1];
+            let env_count = env_refs(&self.shell, &mut env_holder);
+            let env_slice = &env_holder[..env_count];
+            let result = execve(path_text, &argv_refs[..resolved.args.len()], env_slice);
+            if result == -8 {
+                // ENOEXEC script: fall back to external handling with the
+                // custom argv[0] preserved as far as the interpreter allows.
+                let mut interp = Args::new();
+                interp.push_str("/bin/ksh");
+                interp.push_str(path_text);
+                for index in 1..resolved.args.len() {
+                    interp.push_str(resolved.args.text(index));
+                }
+                let mut irefs: [&str; MAX_ARGS + 1] = [""; MAX_ARGS + 1];
+                for index in 0..interp.len() {
+                    irefs[index] = interp.text(index);
+                }
+                let _ = execve("/bin/ksh", &irefs[..interp.len()], env_slice);
+            }
+            eprint("ksh: ");
+            eprint(command);
+            eprint(": cannot execute\n");
+            exit(127);
+        }
         if let Some(status) = self.dispatch_nonexternal(&shifted, in_child) {
             self.shell.should_exit = true;
             self.shell.exit_status = status;
@@ -3517,9 +3586,19 @@ fn read_raw_line(fd: i64, buffer: &mut [u8]) -> Option<usize> {
     }
 }
 
+/// Process-wide shell flavor set at startup (0=ksh, 1=kzsh, 2=kash).
+static mut SHELL_FLAVOR: u8 = 0;
+
 fn print_prompt() {
     let mut buffer = [0u8; 256];
-    print("ksh");
+    // Flavor comes from SHELL_FLAVOR (set from argv[0] / the environment
+    // by the kash/kzsh launchers at startup).
+    let flavor = match unsafe { core::ptr::addr_of!(SHELL_FLAVOR).read() } {
+        1 => "kzsh",
+        2 => "kash",
+        _ => "ksh",
+    };
+    print(flavor);
     if let Ok(len) = getcwd(&mut buffer) {
         if !(len == 1 && buffer[0] == b'/') {
             print(":");
@@ -3611,6 +3690,11 @@ fn init_shell(argc: u64, argv: *const *const u8, envp: *const *const u8) -> Shel
     shell.set_var("HOME", "/");
     shell.set_var("SHELL", "/bin/ksh");
     shell.set_program(get_arg(argv, 0).unwrap_or("/bin/ksh"));
+    // Reserve the flavor slot first: on hosts with a large environment
+    // the 64-entry table may already be full by the time the flavor is
+    // applied below, and a dropped SHELL_FLAVOR would silently lose the
+    // kash/kzsh personality.
+    shell.set_var("SHELL_FLAVOR", "");
     let mut env_overflow_warned = false;
     for index in 0..MAX_VARS {
         let Some(entry) = get_env(envp, index) else {
@@ -3624,6 +3708,36 @@ fn init_shell(argc: u64, argv: *const *const u8, envp: *const *const u8) -> Shel
         if !shell.set_var_entry_inner(entry.as_bytes(), true, false) && !env_overflow_warned {
             env_overflow_warned = true;
             eprint("ksh: warning: inherited environment has more than 64 variables; extras ignored\n");
+        }
+    }
+    // Flavor selection: argv[0] basename wins (kash/kzsh symlinks or
+    // copies); otherwise the SHELL_FLAVOR variable imported from the
+    // environment (exported by the launcher scripts, which exec
+    // `/bin/ksh` directly).  Default is plain ksh.
+    {
+        let prog = get_arg(argv, 0).unwrap_or("");
+        let base = prog.rsplit('/').next().unwrap_or(prog);
+        let from_argv0 = if base == "kzsh" {
+            1
+        } else if base == "kash" {
+            2
+        } else {
+            0
+        };
+        let flavor = if from_argv0 != 0 {
+            from_argv0
+        } else {
+            shell.flavor()
+        };
+        // SAFETY: single-threaded startup, before any prompt is printed.
+        unsafe {
+            core::ptr::addr_of_mut!(SHELL_FLAVOR).write(flavor);
+        }
+        // The slot is already reserved, so these updates cannot overflow.
+        if flavor == 1 {
+            shell.set_var_exported("SHELL_FLAVOR", "kzsh");
+        } else if flavor == 2 {
+            shell.set_var_exported("SHELL_FLAVOR", "kash");
         }
     }
     shell.set_params_from_argv(argc, argv, 1);

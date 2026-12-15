@@ -1,14 +1,17 @@
-# klibc — Musl port (scaffold)
+# klibc — minimal freestanding C library (native subset)
 
-Status: **not built by default.**  This is the former `musl/` placeholder
-under its package name.  The plan is unchanged: build musl statically for
-`x86_64-linux-musl` (`ET_EXEC`, no interpreter), verify the ELF, and prove
-binaries in ring 3 before anything ships.  The syscall surface musl needs
-most (`read`, `write`, `openat`, `fstat`, `brk`, `mmap`, `arch_prctl`,
-`clock_gettime`, `getdents64`, `poll`, `pipe2`, `dup2`, `fork`, `execve`,
-`wait4`) already exists in `src/compat/linux/`; gaps are added there first,
-in original Rust.  Zold-Kernel never vendors or links musl.
+Status: **implemented subset (v0.2.0).**  This is *not* musl: it is an
+original, minimal C runtime for ZoldOS in `src/`:
 
-Note on naming: a build-time Linux UAPI header shim ("linux-kpi" in older
-notes) belongs here, out of tree — it is not a Linux kernel and is never
-linked into Zold-Kernel.
+- `src/klibc.h` — inline syscall wrappers (read/write/openat/close/
+  exit/fork/execve/wait4/mmap/brk numbers), string/memory helpers,
+  `kputs`.
+- `src/start.S` — `_start` shim forwarding `argc/argv/envp` to
+  `main()` (Linux stack-entry ABI), exiting with its status.
+- `src/hello.c` — proof program printing `klibc: hello from C`.
+
+Built by the recipe with the host C compiler in freestanding mode
+(`-nostdlib -static -no-pie -ffreestanding`, load base `0x400000`,
+`ET_EXEC`, no `PT_INTERP`) — the same contract as the Rust `zoldrt`
+binaries.  The full musl port remains future work; this subset exists
+so C programs can be developed and proven in ring 3 today.

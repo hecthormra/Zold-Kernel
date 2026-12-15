@@ -1,5 +1,7 @@
-# kzsh — zsh-like shell (scaffold)
+# kzsh — zsh-flavoured shell
 
-Status: **later variant.**  Reserved for a zsh-flavoured native Rust shell
-on the same runtime as `ksh`.  Until it exists, `ksh` is the only shipped
-native shell.
+Implemented as a launcher over the native `ksh` engine
+(`user/src/bin/ksh.rs`).  The ksh binary selects flavor 1 from `argv[0]`
+(or the exported `SHELL_FLAVOR=kzsh`), which changes the prompt to
+`kzsh>`.  Language compatibility is that of the native ksh; this package
+is the requested name/personality, not a zsh port.

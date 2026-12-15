@@ -1,3 +1,5 @@
 #!/bin/sh
-echo "kzsh: not ported yet; the minimal native ksh ships first (see README.md)" >&2
-exit 1
+# kzsh is a launcher script over the native ksh binary (built by the ksh
+# package).  Nothing to compile; package.sh copies the script.
+set -eu
+mkdir -p "$builddir" || exit 1

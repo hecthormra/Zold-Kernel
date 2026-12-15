@@ -1,0 +1,9 @@
+#!/bin/ksh
+# kzsh launcher: zsh-flavoured personality on the native ksh engine.
+# The ksh binary selects flavor 1 from argv[0]; export it for children.
+SHELL_FLAVOR=kzsh
+export SHELL_FLAVOR
+if [ $# -eq 0 ]; then
+    exec -a kzsh /bin/ksh
+fi
+exec -a kzsh /bin/ksh "$@"
