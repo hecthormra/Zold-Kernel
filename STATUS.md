@@ -191,9 +191,11 @@ backed by implemented source:
     no fake payloads): `kcc`/`kcc++` (GCC port), `klibc-extensions`,
     `rust-minimal`/`rust-runtime`/`zold-rust-kcc`/`zold-rust-lib-kcc`
     (`rustc_codegen_gcc` bootstrap), `zold-kernel-modules` (no module
-    loader), `vim` (explicitly out of scope).  `xz`, `kash`, `kzsh`,
-    `zoldos-binutils`/`zold-binultils` and the `klibc` subset above are
-    now real implementations, not scaffolds.
+    loader), `vim` (explicitly out of scope).  All 27 other `kports/`
+    packages were verified this session with `kpkg install` into a temp
+    prefix (binaries, config, loaders, headers) including the `xz`,
+    `kash`, `kzsh`, `zoldos-binutils`/`zold-binultils` and `klibc`
+    subsets above — real implementations, not scaffolds.
 
 15. **Known subset limits:** `xz` emits/reads only LZMA2 *uncompressed*
     chunks (compressed chunks are rejected with a clear error; block
