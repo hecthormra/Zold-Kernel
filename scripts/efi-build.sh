@@ -35,6 +35,7 @@ rustc --target x86_64-unknown-linux-gnu \
     "$LOADER_SRC"
 
 objcopy -O pei-x86-64 --subsystem 10 --image-base 0x400000 \
+    --strip-debug --strip-unneeded \
     -R .comment -R .note.gnu.property \
     "$BUILD/zold-loader-efi.elf" "$BUILD/zold-loader-efi.efi"
 
@@ -45,9 +46,11 @@ cp "$BUILD/initramfs.tar" "$BUILD/esp-staging/INITRD.TAR"
 # on FAT these are found through 8.3 aliases where the firmware supports
 # LFN.  The loader tries both name sets explicitly.
 
-# 32 MiB is comfortably FAT16 (>= 4085 clusters at 2 KiB/cluster) and small
-# enough to embed as the El Torito EFI image in the hybrid ISO.
-python3 "$ROOT/scripts/make-esp.py" "$BUILD/esp-staging" "$BUILD/esp.img" 32
+# 16 MiB keeps the ESP in FAT16 range (8167 clusters @ 2 KiB/cluster) and,
+# crucially, fits the El Torito boot-image load-size field (u16 sectors):
+# 16 MiB = 32768 sectors (ok), 32 MiB = 65536 wraps to 0 and OVMF rejects
+# the entry before BOOTX64.EFI runs.  The GPT pendrive image wraps the same ESP.
+python3 "$ROOT/scripts/make-esp.py" "$BUILD/esp-staging" "$BUILD/esp.img" 16
 
 echo "efi-loader: $BUILD/zold-loader-efi.efi"
 echo "esp:        $BUILD/esp.img"

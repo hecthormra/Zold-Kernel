@@ -48,13 +48,17 @@ All vectors OK (host cross-check against crypt(3) via openssl/perl)
 | `scripts/kpkg-test.sh` | PASS | Host shell-script package manager fixture |
 | `scripts/ksh-test.sh` | PASS | ksh host (10 checks) + guest QEMU serial (`kpkg build` in ring 3) |
 | `scripts/guest-tools-test.sh` | PASS | Guest proof: kash/kzsh flavors, xz round-trip, nm/readelf/objdump |
-| `scripts/efi-smoke.sh` | FAIL | OVMF firmware found but ISO El Torito UEFI image not bootable (packaging, not kernel) |
-| `scripts/usb-smoke.sh` | FAIL | Depends on UEFI boot; same packaging issue |
+| `scripts/efi-smoke.sh` | PASS | OVMF boots `BOOTX64.EFI` via El Torito; GOP + ring 3 verified |
+| `scripts/usb-smoke.sh` | PASS | USB HID keyboard/mouse via QMP injection (UHCI driver) |
 
-EFI/USB failures are ISO hybrid image packaging: `xorriso -report_el_torito`
-shows the UEFI boot image as only 68 sectors (should be the full 32 MiB ESP).
-The BIOS boot path works perfectly; the kernel and loader-efi are both
-functional — only the hybrid ISO UEFI El Torito entry needs fixing.
+EFI/USB fixed (Dec 15): two packaging bugs, now PASS —
+1. 32 MiB ESP = 65536 sectors wraps the u16 El Torito load-size to 0;
+   ESP is now 16 MiB (32768 sectors, still FAT16).
+2. The ELF->PE `objcopy` kept `.debug_*`/`/NN` sections with bogus
+   virtual addresses ("section below image base"), so OVMF rejected the
+   PE before `BOOTX64.EFI` ran (`BdsDxe: ... Not Found`); added
+   `--strip-debug --strip-unneeded` (636K -> 25K).
+Also dropped stale `WIP efi pendrive` stash (superseded by these fixes).
 
 ### Serial transcript (smoke.sh, GRUB BIOS path)
 
@@ -151,18 +155,12 @@ backed by implemented source:
 
 ## What does NOT work yet / limitations
 
-1. **Hybrid ISO UEFI boot image is not bootable.** `xorriso -report_el_torito`
-   shows the UEFI image as 68 sectors instead of the full 32 MiB ESP. The BIOS
-   path works; the UEFI El Torito entry needs the `efi.img` to be embedded
-   correctly (likely a smaller floppy-sized image or a different xorriso
-   invocation). The `zold-loader-efi` binary and `esp.img` are both valid
-   (ESP mounts and contains `EFI/BOOT/BOOTX64.EFI`, `ZOLDKERN.ELF`,
-   `INITRD.TAR`).
+1. (resolved) Hybrid ISO UEFI boot now works: 16 MiB ESP (fits u16 El
+   Torito load-size, still FAT16) + stripped PE (no bogus debug sections).
+   `scripts/efi-smoke.sh` and `scripts/usb-smoke.sh` both PASS under OVMF.
 
-2. **USB smoke test depends on UEFI boot.** Same packaging issue — once the
-   hybrid ISO UEFI boot is fixed, the USB test should work (UHCI driver is
-   implemented; QEMU default machine has no UHCI, needs explicit `-device
-   usb-kbd/usb-mouse`).
+2. (resolved) USB smoke passes: UHCI driver receives QMP-injected HID
+   keyboard/mouse events through the UEFI boot path.
 
 3. **Single CPU only.** No SMP, no per-CPU data, no secondary-core bring-up
    (ROADMAP 0.3.0 items).
@@ -212,8 +210,8 @@ backed by implemented source:
 - [x] Run 43 unit tests + SHA-512-crypt vectors
 - [x] Run smoke.sh, shell-smoke.sh, loader-smoke.sh, kpkg-test.sh (all PASS)
 - [x] Run ksh-test.sh (host + guest) and guest-tools-test.sh (all PASS)
-- [ ] Fix hybrid ISO UEFI boot image (efi-smoke, usb-smoke; stash
-      `WIP efi pendrive` holds the 8 MiB ESP + objcopy-strip experiment)
+- [x] Fix hybrid ISO UEFI boot image (efi-smoke, usb-smoke PASS; 16 MiB
+      ESP + stripped PE — see Verified results)
 
 ### Phase 2 — Hardening (low risk, high value)
 - [x] Eliminate RWX LOAD segment warning in `linker.ld` (separate RX/RW PHDRs)
