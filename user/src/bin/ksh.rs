@@ -23,7 +23,7 @@ use zoldrt::*;
 
 const MAX_WORD: usize = 96;
 const MAX_TOKENS: usize = 1024;
-const MAX_COMMAND: usize = 8192;
+const MAX_COMMAND: usize = 16384;
 const MAX_LINE: usize = 512;
 const MAX_ARGS: usize = 64;
 const MAX_VARS: usize = 64;
@@ -3529,8 +3529,18 @@ fn print_prompt() {
     print("> ");
 }
 
+/// Accumulation buffer for `run_fd`: a full command block can span many
+/// lines, and MAX_COMMAND bytes on the (256 KiB) user stack per nesting
+/// level is wasteful.  The shell is single-threaded and `run_fd` never
+/// re-enters itself on the same fd, so one static buffer is enough;
+/// forked children inherit a private copy.
+static mut RUN_FD_COMMAND: [u8; MAX_COMMAND] = [0u8; MAX_COMMAND];
+
 fn run_fd(shell: &mut Shell, fd: i64, interactive: bool) -> i32 {
-    let mut command = [0u8; MAX_COMMAND];
+    // SAFETY: single-threaded; nested sourced scripts run on a child
+    // frame after this buffer's contents have been handed to execute_text,
+    // and script nesting depth is bounded by MAX_SOURCE_DEPTH.
+    let command: &mut [u8; MAX_COMMAND] = unsafe { &mut *core::ptr::addr_of_mut!(RUN_FD_COMMAND) };
     let mut len = 0usize;
     let mut status = shell.last_status;
     loop {
