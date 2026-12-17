@@ -16,6 +16,10 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::drivers::ata::AtaDrive;
+use crate::drivers::{ahci, ata};
+use crate::fs::block::{AhciDisk, AtaDisk, BlockDevice, PartitionDevice};
+use crate::fs::gpt::Gpt;
 use crate::fs::initramfs;
 use crate::fs::ufs2::{self, Meta, Stats, Ufs, UfsError, DISK_BYTES};
 use crate::sync::SpinLock;
@@ -36,12 +40,8 @@ pub struct MountInfo {
 static MOUNT: SpinLock<Option<Ufs>> = SpinLock::new(None);
 
 /// Format a UFS2 image on a RAM-backed block device and seed it from the
-/// initramfs archive.
-pub fn mount() -> Result<MountInfo, MountError> {
-    if MOUNT.lock().is_some() {
-        return Err(MountError::AlreadyMounted);
-    }
-
+/// initramfs fallback.
+fn mount_ram() -> Result<MountInfo, MountError> {
     // The seed comes from the parsed initramfs (loaded from the
     // Multiboot2 module by the boot sequence).  Do not attempt a fallback
     // here: without a module that would mean "no seed", and an embedded
@@ -60,6 +60,81 @@ pub fn mount() -> Result<MountInfo, MountError> {
 
     *MOUNT.lock() = Some(fs);
     Ok(MountInfo { stats })
+}
+
+/// Mount a UFS2 filesystem from `device`, seeded from the initramfs.  Returns
+/// `Ok(None)` when the device does not hold a UFS2 root partition.
+fn mount_on_device(mut device: Box<dyn BlockDevice>) -> Result<Option<MountInfo>, MountError> {
+    let mut gpt = match Gpt::parse(&mut *device) {
+        Some(gpt) => gpt,
+        None => return Ok(None),
+    };
+
+    let partition = gpt
+        .find_zold_root()
+        .or_else(|| gpt.first());
+    let Some(part) = partition else {
+        return Ok(None);
+    };
+
+    let part_device = Box::new(PartitionDevice::new(
+        device,
+        part.first_lba,
+        part.last_lba.saturating_sub(part.first_lba).wrapping_add(1),
+    ));
+
+    let mut fs = Ufs::on_device(part_device);
+    if !fs.probe_magic().map_err(MountError::Format)? {
+        return Ok(None);
+    }
+
+    let entries = initramfs::archive_entries();
+    let stats = fs.seed(&entries).map_err(MountError::Seed)?;
+    *MOUNT.lock() = Some(fs);
+    Ok(Some(MountInfo { stats }))
+}
+
+/// Try to mount the root filesystem from a real AHCI/ATA disk.  Returns
+/// `Ok(None)` when no disk with a UFS2 root partition is found.
+fn mount_from_disk() -> Result<Option<MountInfo>, MountError> {
+    // Initialise the block drivers (idempotent if already probed).
+    ahci::init();
+    ata::init();
+
+    // AHCI/SATA ports.
+    for port in 0..ahci::present_count() {
+        if let Some(info) = mount_on_device(Box::new(AhciDisk::new(port)))? {
+            return Ok(Some(info));
+        }
+    }
+
+    // Legacy IDE/ATA drives.
+    for drive in [AtaDrive::Master, AtaDrive::Slave] {
+        if ata::info(drive).is_some() {
+            if let Some(info) = mount_on_device(Box::new(AtaDisk::new(drive)))? {
+                return Ok(Some(info));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+/// Mount the writable UFS2 root filesystem.
+///
+/// Tries a real block device first (AHCI/ATA → GPT → UFS2), then falls back
+/// to a RAM-backed image seeded from the initramfs archive.  This keeps the
+/// system bootable both on real hardware and in the initramfs-only boot path.
+pub fn mount() -> Result<MountInfo, MountError> {
+    if MOUNT.lock().is_some() {
+        return Err(MountError::AlreadyMounted);
+    }
+
+    if let Ok(Some(info)) = mount_from_disk() {
+        return Ok(info);
+    }
+
+    mount_ram()
 }
 
 pub fn is_mounted() -> bool {

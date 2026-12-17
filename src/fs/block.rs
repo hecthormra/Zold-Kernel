@@ -132,3 +132,46 @@ impl BlockDevice for AtaDisk {
         ata::write_sectors(self.drive, lba * SECTOR_SIZE as u64, buf)
     }
 }
+
+// -----------------------------------------------------------------------
+// PartitionDevice: a block device view over a sub-range of another device.
+// -----------------------------------------------------------------------
+
+/// Wraps an underlying block device, exposing only a contiguous range of
+/// sectors starting at `offset_lba`.  Used to present a GPT partition as a
+/// standalone block device to the UFS2 filesystem.
+pub struct PartitionDevice {
+    device: Box<dyn BlockDevice>,
+    offset_lba: u64,
+    sectors: u64,
+}
+
+impl PartitionDevice {
+    pub fn new(device: Box<dyn BlockDevice>, offset_lba: u64, sectors: u64) -> Self {
+        Self {
+            device,
+            offset_lba,
+            sectors,
+        }
+    }
+}
+
+impl BlockDevice for PartitionDevice {
+    fn sectors(&self) -> u64 {
+        self.sectors
+    }
+
+    fn read_sector(&self, lba: u64, buf: &mut Sector) -> bool {
+        if lba >= self.sectors {
+            return false;
+        }
+        self.device.read_sector(self.offset_lba + lba, buf)
+    }
+
+    fn write_sector(&mut self, lba: u64, buf: &Sector) -> bool {
+        if lba >= self.sectors {
+            return false;
+        }
+        self.device.write_sector(self.offset_lba + lba, buf)
+    }
+}

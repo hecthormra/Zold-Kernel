@@ -289,6 +289,15 @@ impl Ufs {
         Self::on_device(Box::new(RamDisk::new(data)))
     }
 
+    /// Returns `true` when the underlying device holds a valid UFS2
+    /// superblock (magic number matches).  Used to tell a formatted disk
+    /// apart from a blank or foreign filesystem before mounting it as root.
+    pub fn probe_magic(&mut self) -> Result<bool, UfsError> {
+        let mut buf = [0u8; 4];
+        self.cache.read_bytes(SBLOCK_OFFSET + 1372, &mut buf)?;
+        Ok(u32::from_le_bytes(buf) == FS_UFS2_MAGIC)
+    }
+
     fn cache(&mut self) -> &mut SectorCache {
         &mut self.cache
     }
