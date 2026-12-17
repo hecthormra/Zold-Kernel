@@ -1,6 +1,6 @@
 # Zold-Kernel — Status Report
 
-Generated: Mon Dec 14 2026; updated Tue Dec 15 2026
+Generated: Mon Dec 14 2026; updated Wed Dec 16 2026
 Project: ZoldOS bootstrap kernel (freestanding x86_64, Rust)
 Current version: 0.1.0 (Cargo.toml)
 
@@ -51,8 +51,11 @@ All vectors OK (host cross-check against crypt(3) via openssl/perl)
 | `scripts/efi-smoke.sh` | PASS | OVMF boots `BOOTX64.EFI` via El Torito; GOP + ring 3 verified |
 | `scripts/usb-smoke.sh` | PASS | USB HID keyboard/mouse via QMP injection (UHCI driver) |
 | In-guest `install /dev/hda --yes` | PASS | Ring-3 direct disk installer writes hybrid GPT/MBR disk (64 MiB QEMU image) |
-| Direct BIOS boot of installed disk | PASS | No ISO/CD: MBR stage1 -> stage2 (LBA 34) -> kernel+initramfs raw area, ring 3 |
-| Direct UEFI boot of installed disk | PASS | OVMF loads `BOOTX64.EFI` from GPT ESP on the same disk, GOP + ring 3 |
+| In-guest `install /dev/sd --yes` | PASS | Same installer on SATA/AHCI (`/dev/sd` maps to first AHCI port) |
+| Direct BIOS boot of installed disk | PASS | IDE only: MBR stage1 -> stage2 (LBA 34) -> kernel+initramfs raw area, ring 3 |
+| Direct UEFI boot of installed disk (IDE) | PASS | OVMF loads `BOOTX64.EFI` from GPT ESP, GOP + ring 3 |
+| Direct UEFI boot of installed disk (SATA/AHCI) | PASS | Same on q35+AHCI; kernel sees `/dev/sda`, GOP + ring 3 |
+| Direct BIOS boot of SATA-only disk | Limitation | Stage1 legacy loader reads stage2 via ATA PIO on `0x1F0`, absent on SATA-only; UEFI path works instead |
 
 EFI/USB fixed (Dec 15): two packaging bugs, now PASS —
 1. 32 MiB ESP = 65536 sectors wraps the u16 El Torito load-size to 0;
@@ -165,7 +168,8 @@ backed by implemented source:
 | Independent `zold-loader` BIOS bootloader | Implemented + tested | `loader/` (MBR + stage 2) |
 | Independent `zold-loader-efi` UEFI bootloader | Implemented + tested | `loader-efi/` (OVMF, ISO and installed GPT disk) |
 | ATA PIO block driver (primary master/slave, LBA28) | Implemented + tested | `src/drivers/ata.rs` (IDENTIFY probe, read/write/flush, polling) |
-| Block device fds `/dev/hda`, `/dev/hdb`, `/dev/null` | Implemented + tested | `src/compat/linux/process.rs` (`DescKind::Block/Null`; root-only writes) |
+| AHCI/SATA block driver (polled, 1 sector/cmd, no NCQ/IRQ) | Implemented + tested | `src/drivers/ahci.rs` (PCI probe, ABAR MMIO, COMRESET, IDENTIFY, READ/WRITE DMA EXT, FLUSH); ports `/dev/sda`..`/dev/sdf` |
+| Block device fds `/dev/hda`, `/dev/hdb`, `/dev/sd`..`/dev/sdf`, `/dev/null` | Implemented + tested | `src/compat/linux/process.rs` (`DescKind::Block`; IDE major 3, SATA major 8; root-only writes) |
 | In-guest direct disk installer (hybrid GPT+MBR) | Implemented + tested | `user/src/bin/install.rs`, `scripts/make-install-payloads.py` |
 | BIOS+UEFI hybrid ISO | Implemented (BIOS works, UEFI packaging broken) | `scripts/iso-hybrid.sh` |
 | Polled UHCI USB + HID keyboard/mouse | Implemented | `src/drivers/usb.rs` |
@@ -187,10 +191,12 @@ backed by implemented source:
 
 4. **No preemptive scheduler.** Cooperative bootstrap process only.
 
-5. (partially resolved) ATA PIO LBA28 driver exists (primary master/slave)
-   and backs `/dev/hda`/`/dev/hdb`; AHCI/SATA and partition-table parsing
-   in-kernel do not exist yet. The installer writes the GPT/MBR layout
-   itself; the kernel still roots on the in-RAM UFS2 disk.
+5. (resolved) ATA PIO LBA28 driver (primary master/slave) and AHCI/SATA
+   driver (polled, one sector per command, no NCQ/IRQ) are implemented and
+   back `/dev/hda`/`/dev/hdb` and `/dev/sda`..`/dev/sdf` respectively.
+   AHCI UEFI boot from an installed GPT disk verified under OVMF/q35.
+   BIOS boot from a SATA-only disk remains limited: stage1 legacy loader
+   reads stage2 via ATA PIO on `0x1F0`, absent on SATA-only; UEFI path works.
 
 6. **No general VFS layer.** File operations route through UFS2 root only;
    the only device nodes are `/dev/hda`, `/dev/hdb` and `/dev/null`.
@@ -244,8 +250,9 @@ backed by implemented source:
 
 ### Phase 3 — Storage & VFS
 - [x] ATA PIO LBA28 driver + `/dev/hda`/`/dev/hdb` block fds + `/dev/null`
+- [x] AHCI/SATA driver + `/dev/sda`..`/dev/sdf` block fds
 - [x] In-guest direct disk installer (hybrid BIOS+UEFI GPT disk)
-- [ ] AHCI/SATA driver + in-kernel partition table parsing
+- [ ] In-kernel partition table parsing
 - [ ] General VFS layer + device files
 
 ### Phase 4 — Scheduling & SMP

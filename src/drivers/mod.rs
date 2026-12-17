@@ -1,5 +1,6 @@
 //! Device drivers.
 
+pub mod ahci;
 pub mod ata;
 pub mod fb;
 pub mod font8x16;

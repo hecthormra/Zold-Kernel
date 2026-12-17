@@ -222,6 +222,7 @@ pub fn boot(magic: u32, info_ptr: u32) -> ! {
     // /dev/hda|hdb.  Absence is fine (CD-ROMs and USB media have no ATA
     // primary master) and never blocks the boot.
     drivers::ata::init();
+    drivers::ahci::init();
 
     // Hand off to the first kernel process: integrated self-tests and shell.
     bootstrap::run()

@@ -19,7 +19,7 @@ use crate::arch::x86_64::paging::{
 };
 use crate::arch::x86_64::{enter_user_mode, enter_user_regs, exit_user_mode, UserRegs};
 use crate::boot::phys_to_virt;
-use crate::drivers::{ata, pit};
+use crate::drivers::{ahci, ata, pit};
 use crate::fs::{initramfs, root};
 use crate::interrupts::InterruptFrame;
 use crate::memory;
@@ -83,6 +83,47 @@ impl From<PageTableError> for ProcessError {
 // Shared open-file descriptions and pipes
 // ---------------------------------------------------------------------------
 
+/// A whole-disk block device behind a ring-3 fd.  `/dev/hda|hdb` map to
+/// the legacy IDE drives; `/dev/sda`..`/dev/sdf` map to AHCI ports in
+/// order.  Both backends are sector-aligned (512-byte) byte streams.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockDev {
+    Ide(ata::AtaDrive),
+    Sata(usize),
+}
+
+impl BlockDev {
+    fn sectors(&self) -> Option<u64> {
+        match self {
+            BlockDev::Ide(drive) => ata::info(*drive).map(|i| i.sectors),
+            BlockDev::Sata(port) => ahci::info(*port).map(|i| i.sectors),
+        }
+    }
+
+    fn read(&self, byte_pos: u64, buffer: &mut [u8]) -> bool {
+        match self {
+            BlockDev::Ide(drive) => ata::read_sectors(*drive, byte_pos, buffer),
+            BlockDev::Sata(port) => ahci::read_sectors(*port, byte_pos, buffer),
+        }
+    }
+
+    fn write(&self, byte_pos: u64, buffer: &[u8]) -> bool {
+        match self {
+            BlockDev::Ide(drive) => ata::write_sectors(*drive, byte_pos, buffer),
+            BlockDev::Sata(port) => ahci::write_sectors(*port, byte_pos, buffer),
+        }
+    }
+
+    /// Linux-style major/minor for stat: IDE 3.x, SCSI/SATA 8.x.
+    fn rdev(&self) -> u64 {
+        match self {
+            BlockDev::Ide(ata::AtaDrive::Master) => (3 << 8) | 0,
+            BlockDev::Ide(ata::AtaDrive::Slave) => (3 << 8) | 64,
+            BlockDev::Sata(port) => (8 << 8) | ((*port as u64) * 16),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum DescKind {
     Stdin,
@@ -93,9 +134,9 @@ enum DescKind {
     ProcFile(Vec<u8>),
     PipeRead(usize),
     PipeWrite(usize),
-    /// Raw IDE disk (`/dev/hda` master, `/dev/hdb` slave) serviced by the
-    /// ATA PIO driver in the kernel.  Offsets must stay sector-aligned.
-    Block(ata::AtaDrive),
+    /// Raw disk serviced in-kernel (legacy IDE via the ATA PIO driver,
+    /// SATA via AHCI).  Offsets must stay sector-aligned.
+    Block(BlockDev),
     /// `/dev/null`: reads as EOF, writes are discarded.
     Null,
 }
@@ -725,6 +766,22 @@ pub fn validate_exec(path: &str) -> Result<(), i64> {
         context.check_access(meta.mode, meta.uid, meta.gid, PERM_EXEC)
     })??;
     elf::parse(&data).map(|_| ()).map_err(|_| ENOEXEC)
+}
+
+/// Parse a resolved `dev/sdX` path (X = a-f, or bare `sd` for port 0)
+/// into an AHCI port index.
+fn sata_port(resolved: &str) -> Option<usize> {
+    let rest = resolved.strip_prefix("dev/sd")?;
+    if rest.is_empty() {
+        return Some(0); // /dev/sd -> first AHCI port
+    }
+    let mut chars = rest.chars();
+    let letter = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    let index = (letter as u32).wrapping_sub(b'a' as u32);
+    (index < ahci::MAX_PORTS as u32).then_some(index as usize)
 }
 
 impl UserContext {
@@ -1476,7 +1533,7 @@ impl UserContext {
         }
     }
 
-    fn open_block(&mut self, drive: ata::AtaDrive, flags: u64) -> Result<u64, i64> {
+    fn open_block(&mut self, drive: BlockDev, flags: u64) -> Result<u64, i64> {
         let accmode = flags & 0o3;
         let wants_write = accmode == O_WRONLY || accmode == O_RDWR;
         if wants_write && !self.privileged() {
@@ -1485,8 +1542,7 @@ impl UserContext {
         if flags & O_DIRECTORY != 0 || flags & O_CREAT != 0 || flags & O_TRUNC != 0 {
             return Err(EINVAL);
         }
-        let info = ata::info(drive).ok_or(ENODEV)?;
-        if info.sectors == 0 {
+        if drive.sectors().filter(|&n| n != 0).is_none() {
             return Err(ENODEV);
         }
         let id = {
@@ -1510,10 +1566,13 @@ impl UserContext {
     pub fn open(&mut self, path: &str, flags: u64) -> Result<u64, i64> {
         let resolved = self.resolve(path);
         if resolved == "dev/hda" {
-            return self.open_block(ata::AtaDrive::Master, flags);
+            return self.open_block(BlockDev::Ide(ata::AtaDrive::Master), flags);
         }
         if resolved == "dev/hdb" {
-            return self.open_block(ata::AtaDrive::Slave, flags);
+            return self.open_block(BlockDev::Ide(ata::AtaDrive::Slave), flags);
+        }
+        if let Some(port) = sata_port(&resolved) {
+            return self.open_block(BlockDev::Sata(port), flags);
         }
         if resolved == "dev/null" {
             return self.open_null(flags);
@@ -1729,11 +1788,10 @@ impl UserContext {
                 Ok(count)
             }
             DescKind::Block(drive) => {
-                if offset % ata::SECTOR_SIZE != 0 || buffer.len() % ata::SECTOR_SIZE != 0 {
+                if offset % 512 != 0 || buffer.len() % 512 != 0 {
                     return Err(EINVAL);
                 }
-                let info = ata::info(drive).ok_or(ENODEV)?;
-                let capacity = info.sectors * ata::SECTOR_SIZE as u64;
+                let capacity = drive.sectors().ok_or(ENODEV)? * 512;
                 if offset as u64 >= capacity {
                     return Ok(0);
                 }
@@ -1743,7 +1801,7 @@ impl UserContext {
                 if count == 0 {
                     return Ok(0);
                 }
-                if !ata::read_sectors(drive, offset as u64, &mut buffer[..count]) {
+                if !drive.read(offset as u64, &mut buffer[..count]) {
                     return Err(EIO);
                 }
                 TABLES.lock().descs[id].offset += count;
@@ -1819,10 +1877,10 @@ impl UserContext {
                 Ok(count)
             }
             DescKind::Block(drive) => {
-                if offset % ata::SECTOR_SIZE != 0 || buffer.len() % ata::SECTOR_SIZE != 0 {
+                if offset % 512 != 0 || buffer.len() % 512 != 0 {
                     return Err(EINVAL);
                 }
-                if !ata::write_sectors(drive, offset as u64, buffer) {
+                if !drive.write(offset as u64, buffer) {
                     return Err(EIO);
                 }
                 TABLES.lock().descs[id].offset += buffer.len();
@@ -1850,9 +1908,7 @@ impl UserContext {
                 DescKind::Block(drive) => (
                     false,
                     desc.offset,
-                    ata::info(*drive)
-                        .map(|info| (info.sectors * ata::SECTOR_SIZE as u64) as i64)
-                        .unwrap_or(0),
+                    drive.sectors().map(|n| (n * 512) as i64).unwrap_or(0),
                 ),
                 DescKind::Null => (false, desc.offset, 0),
                 DescKind::ProcFile(data) => (false, desc.offset, data.len() as i64),
@@ -1896,18 +1952,14 @@ impl UserContext {
                 Ok(())
             }
             DescKind::Block(drive) => {
-                let info = ata::info(drive).ok_or(ENODEV)?;
+                let sectors = drive.sectors().ok_or(ENODEV)?;
                 *stat = Stat::empty();
                 stat.st_mode = S_IFBLK | 0o660;
-                stat.st_rdev = if drive == ata::AtaDrive::Master {
-                    (8 << 8) | 0
-                } else {
-                    (8 << 8) | 16
-                };
-                stat.st_size = (info.sectors * ata::SECTOR_SIZE as u64) as i64;
+                stat.st_rdev = drive.rdev() as u64;
+                stat.st_size = (sectors * 512) as i64;
                 stat.st_nlink = 1;
-                stat.st_blksize = ata::SECTOR_SIZE as i64;
-                stat.st_blocks = (info.sectors * ata::SECTOR_SIZE as u64 / 512) as i64;
+                stat.st_blksize = 512;
+                stat.st_blocks = sectors as i64;
                 Ok(())
             }
             DescKind::Null => {
@@ -1936,27 +1988,25 @@ impl UserContext {
 
     pub fn stat_path(&mut self, path: &str, stat: &mut Stat) -> Result<(), i64> {
         let resolved = self.resolve(path);
-        if resolved == "dev/hda" || resolved == "dev/hdb" || resolved == "dev/null" {
+        if resolved == "dev/hda" || resolved == "dev/hdb" || resolved == "dev/null"
+            || sata_port(&resolved).is_some()
+        {
             let drive = if resolved == "dev/hda" {
-                Some(ata::AtaDrive::Master)
+                Some(BlockDev::Ide(ata::AtaDrive::Master))
             } else if resolved == "dev/hdb" {
-                Some(ata::AtaDrive::Slave)
+                Some(BlockDev::Ide(ata::AtaDrive::Slave))
             } else {
-                None
+                sata_port(&resolved).map(BlockDev::Sata)
             };
             if let Some(drive) = drive {
-                let info = ata::info(drive).ok_or(ENODEV)?;
+                let sectors = drive.sectors().ok_or(ENODEV)?;
                 *stat = Stat::empty();
                 stat.st_mode = S_IFBLK | 0o660;
-                stat.st_rdev = if drive == ata::AtaDrive::Master {
-                    (8 << 8) | 0
-                } else {
-                    (8 << 8) | 16
-                };
-                stat.st_size = (info.sectors * ata::SECTOR_SIZE as u64) as i64;
+                stat.st_rdev = drive.rdev() as u64;
+                stat.st_size = (sectors * 512) as i64;
                 stat.st_nlink = 1;
-                stat.st_blksize = ata::SECTOR_SIZE as i64;
-                stat.st_blocks = (info.sectors * ata::SECTOR_SIZE as u64 / 512) as i64;
+                stat.st_blksize = 512;
+                stat.st_blocks = sectors as i64;
                 return Ok(());
             }
             *stat = Stat::empty();

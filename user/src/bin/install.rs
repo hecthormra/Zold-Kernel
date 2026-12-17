@@ -9,8 +9,8 @@
 //!     header/entries); stage 2 reads its config at LBA 97 and loads the
 //!     same kernel/initramfs pair from raw sectors after the ESP.
 //!
-//! The target is addressed as /dev/hda (ATA primary master) or /dev/hdb
-//! (primary slave) through the kernel ATA PIO driver.  The kernel grants
+//! The target is addressed as /dev/hda|hdb (legacy IDE) or /dev/sda..f
+//! (SATA/AHCI ports) through the kernel block drivers.  The kernel grants
 //! raw write access only to root, and this program additionally demands
 //! an explicit confirmation on stdin: the whole disk is overwritten.
 //!
@@ -743,7 +743,7 @@ fn open_rw(path: &str) -> i64 {
 
 fn usage() -> ! {
     eprint("usage: install <target> [--yes]\n");
-    eprint("  <target>  /dev/hda (ATA primary master) or /dev/hdb (slave)\n");
+    eprint("  <target>  /dev/hda|hdb (IDE) or /dev/sda../dev/sdf (SATA)\n");
     eprint("  --yes     skip the interactive confirmation\n");
     exit(2)
 }
@@ -763,8 +763,9 @@ pub extern "C" fn _start_rust(argc: u64, argv: *const *const u8) -> ! {
             _ => usage(),
         }
     }
-    if target != "/dev/hda" && target != "/dev/hdb" {
-        err("target must be /dev/hda or /dev/hdb");
+    let is_sata = target.starts_with("/dev/sd");
+    if target != "/dev/hda" && target != "/dev/hdb" && !is_sata {
+        err("target must be /dev/hda|hdb (IDE) or /dev/sd.. (SATA)");
     }
 
     // Payloads first: refuse to touch the disk without every piece.
@@ -813,7 +814,7 @@ pub extern "C" fn _start_rust(argc: u64, argv: *const *const u8) -> ! {
     }
     let fd = open_rw(target);
     if fd < 0 {
-        err("cannot open target (root required, ATA drive present?)");
+        err("cannot open target (root required, drive present?)");
     }
 
     // Size probe through SEEK_END (block fds report the ATA capacity).
@@ -827,9 +828,12 @@ pub extern "C" fn _start_rust(argc: u64, argv: *const *const u8) -> ! {
         + (kernel_len as u64).div_ceil(SECTOR as u64)
         + (initramfs_len as u64).div_ceil(SECTOR as u64)
         + 33;
-    if total_sectors < needed || total_sectors > MAX_DISK_MIB * 1024 * 1024 / SECTOR as u64 {
+    let cap_sectors = MAX_DISK_MIB * 1024 * 1024 / SECTOR as u64;
+    if total_sectors < needed
+        || (total_sectors != 0xFFFF_FFFF && total_sectors > cap_sectors)
+    {
         close(fd);
-        err("target disk too small (or beyond the 64 MiB LBA28 installer cap)");
+        err("target disk too small (or beyond the 64 MiB installer cap)");
     }
 
     print("install: ");
@@ -861,7 +865,6 @@ pub extern "C" fn _start_rust(argc: u64, argv: *const *const u8) -> ! {
         close(fd);
         err(stage);
     }
-    // 2. Raw BIOS payloads after the ESP.
     let kernel_sectors = (kernel_len as u64).div_ceil(SECTOR as u64);
     let init_sectors = (initramfs_len as u64).div_ceil(SECTOR as u64);
     let init_lba = RAW_KERNEL_LBA + kernel_sectors;
