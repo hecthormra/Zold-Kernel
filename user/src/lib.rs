@@ -63,6 +63,7 @@ pub const SYS_OPENAT: u64 = 257;
 pub const SYS_MKDIRAT: u64 = 258;
 pub const SYS_UNLINKAT: u64 = 263;
 pub const SYS_GETDENTS64: u64 = 217;
+pub const SYS_UFS2_FORMAT: u64 = 400;
 
 pub const AT_FDCWD: u64 = (-100i64) as u64;
 pub const AT_REMOVEDIR: u64 = 0x200;
@@ -464,6 +465,22 @@ pub fn read_line(fd: i64, buffer: &mut [u8]) -> usize {
         }
     }
     count
+}
+
+/// Format a block-device partition as UFS2 and seed it from the initramfs.
+/// Returns 0 on success or a negative errno.
+pub fn ufs2_format(fd: i64, offset_lba: u64, num_sectors: u64) -> i64 {
+    unsafe {
+        syscall(
+            SYS_UFS2_FORMAT,
+            fd as u64,
+            offset_lba,
+            num_sectors,
+            0,
+            0,
+            0,
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------

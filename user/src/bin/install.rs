@@ -665,22 +665,35 @@ fn guid_bytes(text: &str) -> [u8; 16] {
     fields[0]
 }
 
-fn write_gpt_headers(fd: i64, total_sectors: u64, esp_sectors: u64) -> Result<(), &'static str> {
+fn write_gpt_headers(fd: i64, total_sectors: u64, esp_sectors: u64,
+                     root_lba: u64, root_sectors: u64) -> Result<(), &'static str> {
     // Protective MBR is written by the caller (it must carry the BIOS
     // stage 1 boot code); here we write headers + entries only.
     let esp_type = guid_bytes("C12A7328-F81F-11D2-BA4B-00A0C93EC93B");
-    let part_guid = guid_bytes("5A4C4431-4553-5031-8000-000000000001");
+    let root_type = guid_bytes("D4B3A1C2-F6E5-7890-ABCD-EF1234567890");
+    let esp_guid = guid_bytes("5A4C4431-4553-5031-8000-000000000001");
+    let root_guid = guid_bytes("5A4C4431-4553-5031-8000-000000000002");
     let disk_guid = guid_bytes("11111111-2222-3333-4444-555555555555");
 
     let mut entries = [0u8; 128 * 128];
+    // Entry 0: EFI System Partition.
     entries[..16].copy_from_slice(&esp_type);
-    entries[16..32].copy_from_slice(&part_guid);
+    entries[16..32].copy_from_slice(&esp_guid);
     put_u64(&mut entries, 32, ESP_LBA);
     put_u64(&mut entries, 40, ESP_LBA + esp_sectors - 1);
     put_u64(&mut entries, 48, 0);
-    // Partition name "ZoldOS ESP" in UTF-16LE at offset 56.
     for (i, ch) in "ZoldOS ESP".encode_utf16().enumerate() {
         put_u16(&mut entries, 56 + i * 2, ch);
+    }
+    // Entry 1: Zold root UFS2 partition.
+    let off = 128;
+    entries[off..off + 16].copy_from_slice(&root_type);
+    entries[off + 16..off + 32].copy_from_slice(&root_guid);
+    put_u64(&mut entries, off + 32, root_lba);
+    put_u64(&mut entries, off + 40, root_lba + root_sectors - 1);
+    put_u64(&mut entries, off + 48, 0);
+    for (i, ch) in "ZoldOS root".encode_utf16().enumerate() {
+        put_u16(&mut entries, off + 56 + i * 2, ch);
     }
     let entries_crc = crc32(&entries);
 
@@ -871,6 +884,14 @@ pub extern "C" fn _start_rust(argc: u64, argv: *const *const u8) -> ! {
     write_padded(fd, RAW_KERNEL_LBA, kernel);
     write_padded(fd, init_lba, initramfs);
 
+    // Root UFS2 partition starts right after the raw kernel + initramfs.
+    let root_lba = init_lba + init_sectors;
+    let root_sectors = total_sectors - root_lba;
+    if root_sectors < 64 {
+        close(fd);
+        err("target disk too small for a root partition");
+    }
+
     // 3. BIOS stage 2 (LBA 34) + config (LBA 97).
     let mut s2padded = [0u8; 63 * SECTOR];
     s2padded[..stage2_len].copy_from_slice(&stage2[..stage2_len]);
@@ -911,9 +932,15 @@ pub extern "C" fn _start_rust(argc: u64, argv: *const *const u8) -> ! {
     }
 
     // 5. GPT headers + entries (primary and backup).
-    if let Err(stage) = write_gpt_headers(fd, total_sectors, ESP_SECTORS) {
+    if let Err(stage) = write_gpt_headers(fd, total_sectors, ESP_SECTORS, root_lba, root_sectors) {
         close(fd);
         err(stage);
+    }
+
+    // 6. Format the root partition as UFS2 and seed it from the initramfs.
+    if ufs2_format(fd, root_lba, root_sectors) < 0 {
+        close(fd);
+        err("ufs2 format/seed of root partition failed");
     }
     // 6. Read-back verification of the pieces that boot the machine.
     let ok = readback(fd, 0, &mbr)

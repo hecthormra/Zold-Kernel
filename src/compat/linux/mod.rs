@@ -152,6 +152,7 @@ pub fn handle(frame: &mut InterruptFrame) {
         SYS_NEWFSTATAT => sys_newfstatat(a1, a2, a3, a4),
         SYS_SET_ROBUST_LIST => Ok(0),
         SYS_PRLIMIT64 => sys_prlimit64(a1, a2, a3, a4),
+        SYS_UFS2_FORMAT => sys_ufs2_format(a1, a2, a3),
         SYS_GETRANDOM => sys_getrandom(a1, a2, a3),
         SYS_POLL => sys_poll(a1, a2, a3 as i64),
         SYS_DUP => sys_dup(a1),
@@ -234,6 +235,12 @@ pub fn handle_native(frame: &mut InterruptFrame) {
         Ok(value) => value as u64,
         Err(error) => error as u64,
     };
+}
+
+/// Format a partition on a block-device fd as UFS2 and seed it from the
+/// initramfs already in memory.  Arguments: `fd`, `offset_lba`, `num_sectors`.
+fn sys_ufs2_format(fd: u64, offset_lba: u64, num_sectors: u64) -> Result<i64, i64> {
+    process::sys_ufs2_format(fd, offset_lba, num_sectors)
 }
 
 // ---------------------------------------------------------------------------

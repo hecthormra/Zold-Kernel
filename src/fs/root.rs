@@ -65,7 +65,7 @@ fn mount_ram() -> Result<MountInfo, MountError> {
 /// Mount a UFS2 filesystem from `device`, seeded from the initramfs.  Returns
 /// `Ok(None)` when the device does not hold a UFS2 root partition.
 fn mount_on_device(mut device: Box<dyn BlockDevice>) -> Result<Option<MountInfo>, MountError> {
-    let mut gpt = match Gpt::parse(&mut *device) {
+    let gpt = match Gpt::parse(&mut *device) {
         Some(gpt) => gpt,
         None => return Ok(None),
     };

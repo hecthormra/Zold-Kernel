@@ -21,6 +21,8 @@ use crate::arch::x86_64::{enter_user_mode, enter_user_regs, exit_user_mode, User
 use crate::boot::phys_to_virt;
 use crate::drivers::{ahci, ata, pit};
 use crate::fs::{initramfs, root};
+use crate::fs::block::{AhciDisk, AtaDisk, BlockDevice, PartitionDevice};
+use crate::fs::ufs2::Ufs;
 use crate::interrupts::InterruptFrame;
 use crate::memory;
 use crate::memory::frame::PhysFrame;
@@ -122,6 +124,37 @@ impl BlockDev {
             BlockDev::Sata(port) => (8 << 8) | ((*port as u64) * 16),
         }
     }
+
+    /// Convert this block drive into a `Box<dyn BlockDevice>` so the UFS2
+    /// formatter can format and seed a partition on it.
+    fn as_block_device(self) -> Option<Box<dyn BlockDevice>> {
+        match self {
+            BlockDev::Sata(port) => Some(Box::new(AhciDisk::new(port))),
+            BlockDev::Ide(drive) => Some(Box::new(AtaDisk::new(drive))),
+        }
+    }
+}
+
+/// Format a partition on a block-device fd as UFS2 and seed it from the
+/// initramfs already in memory.  Arguments: `fd`, `offset_lba`, `num_sectors`.
+pub fn sys_ufs2_format(fd: u64, offset_lba: u64, num_sectors: u64) -> Result<i64, i64> {
+    with_context(|context| {
+        let id = context.fd_desc(fd)?;
+        let drive = {
+            let tables = TABLES.lock();
+            match &tables.descs[id].kind {
+                DescKind::Block(drive) => *drive,
+                _ => return Err(EBADF),
+            }
+        };
+        let device = drive.as_block_device().ok_or(ENODEV)?;
+        let part_device = Box::new(PartitionDevice::new(device, offset_lba, num_sectors));
+        let mut fs = Ufs::on_device(part_device);
+        fs.format().map_err(|_| EIO)?;
+        let entries = initramfs::archive_entries();
+        fs.seed(&entries).map_err(|_| EIO)?;
+        Ok(0)
+    })?
 }
 
 #[derive(Clone, Debug)]
