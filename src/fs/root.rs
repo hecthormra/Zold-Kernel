@@ -1,47 +1,41 @@
 //! Writable root filesystem facade.
 //!
-//! At boot the kernel formats a UFS2 filesystem on an in-RAM disk built from
-//! physically contiguous frames, then seeds it from the initramfs archive.
-//! From that point on `/` is writable: native programs can create files,
-//! redirect output and make directories through the Linux-compatible syscall
-//! layer.
+//! At boot the kernel formats a UFS2 filesystem and seeds it from the
+//! initramfs archive.  From that point on `/` is writable: native programs
+//! can create files, redirect output and make directories through the
+//! Linux-compatible syscall layer.
 //!
 //! Until [`mount`] succeeds the facade falls back to the read-only initramfs,
 //! which keeps the very early boot and host tests working.  Once mounted the
 //! UFS2 image is authoritative; deleted files do not reappear from the
 //! archive.
+//!
+//! The UFS2 image currently lives in RAM (`RamDisk`, backed by a heap
+//! buffer).  The next milestone moves it to a real AHCI/ATA partition.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::boot::phys_to_virt;
 use crate::fs::initramfs;
 use crate::fs::ufs2::{self, Meta, Stats, Ufs, UfsError, DISK_BYTES};
-use crate::memory;
-use crate::memory::frame::FRAME_SIZE;
 use crate::sync::SpinLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MountError {
     AlreadyMounted,
-    NoFrames,
+    NoSpace,
     Format(UfsError),
     Seed(UfsError),
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct MountInfo {
-    pub frames: usize,
     pub stats: Stats,
 }
 
-struct Region {
-    virt: u64,
-}
+static MOUNT: SpinLock<Option<Ufs>> = SpinLock::new(None);
 
-static MOUNT: SpinLock<Option<Region>> = SpinLock::new(None);
-
-/// Format a UFS2 image on freshly allocated frames and seed it from the
+/// Format a UFS2 image on a RAM-backed block device and seed it from the
 /// initramfs archive.
 pub fn mount() -> Result<MountInfo, MountError> {
     if MOUNT.lock().is_some() {
@@ -56,26 +50,16 @@ pub fn mount() -> Result<MountInfo, MountError> {
         return Err(MountError::Format(UfsError::Invalid));
     }
 
-    let frames = DISK_BYTES / FRAME_SIZE as usize;
-    let start = memory::allocate_frames(frames).ok_or(MountError::NoFrames)?;
-    let virt = phys_to_virt(start.start_address());
-
-    // SAFETY: `allocate_frames` returned a contiguous, exclusively owned run of
-    // physical frames; the direct map aliases it read/write for the kernel.
-    unsafe {
-        core::ptr::write_bytes(virt as *mut u8, 0, DISK_BYTES);
-    }
+    let mut buf = Vec::new();
+    buf.resize(DISK_BYTES, 0);
+    let mut fs = Ufs::from_vec(buf);
+    fs.format().map_err(MountError::Format)?;
 
     let entries = initramfs::archive_entries();
-    let stats = {
-        let image = unsafe { core::slice::from_raw_parts_mut(virt as *mut u8, DISK_BYTES) };
-        let mut fs = Ufs::new(image);
-        fs.format().map_err(MountError::Format)?;
-        fs.seed(&entries).map_err(MountError::Seed)?
-    };
+    let stats = fs.seed(&entries).map_err(MountError::Seed)?;
 
-    *MOUNT.lock() = Some(Region { virt });
-    Ok(MountInfo { frames, stats })
+    *MOUNT.lock() = Some(fs);
+    Ok(MountInfo { stats })
 }
 
 pub fn is_mounted() -> bool {
@@ -86,14 +70,10 @@ pub fn is_mounted() -> bool {
 ///
 /// The returned closure must not call back into this module: the lock is not
 /// reentrant.
-fn with_fs<R>(f: impl FnOnce(&mut Ufs<'_>) -> R) -> Option<R> {
-    let guard = MOUNT.lock();
-    let region = guard.as_ref()?;
-    // SAFETY: the region is exclusively owned by the mount and only mutated
-    // while the spin lock above is held.
-    let image = unsafe { core::slice::from_raw_parts_mut(region.virt as *mut u8, DISK_BYTES) };
-    let mut fs = Ufs::new(image);
-    Some(f(&mut fs))
+fn with_fs<R>(f: impl FnOnce(&mut Ufs) -> R) -> Option<R> {
+    let mut guard = MOUNT.lock();
+    let fs = guard.as_mut()?;
+    Some(f(fs))
 }
 
 fn fallback_meta(path: &str) -> Option<Meta> {
@@ -235,5 +215,5 @@ pub fn unlink(path: &str) -> Result<(), UfsError> {
 }
 
 pub fn stats() -> Option<Stats> {
-    with_fs(|fs| fs.stats())
+    with_fs(|fs| fs.stats()).and_then(Result::ok)
 }

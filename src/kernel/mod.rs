@@ -162,9 +162,8 @@ pub fn boot(magic: u32, info_ptr: u32) -> ! {
 
     match crate::fs::root::mount() {
         Ok(info) => println!(
-            "[fs] UFS2 root mounted: {} MiB from {} frames, {} files, {} dirs, {} free blocks",
+            "[fs] UFS2 root mounted: {} MiB, {} files, {} dirs, {} free blocks",
             ufs2::DISK_BYTES / (1024 * 1024),
-            info.frames,
             info.stats.files,
             info.stats.directories,
             info.stats.free_blocks
