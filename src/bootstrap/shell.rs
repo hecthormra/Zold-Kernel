@@ -53,6 +53,7 @@ pub fn execute(line: &str) {
             println!("  kpkg [args...]  run the shell-script package manager");
             println!("  usbinfo         UHCI controller and HID device state");
             println!("  halt            stop the kernel");
+            println!("  install <dev> [--yes]   instalar rootfs UFS2 em disco (ex: install /dev/sda --yes)");
         }
         "version" => {
             println!(
@@ -170,6 +171,13 @@ pub fn execute(line: &str) {
         "halt" => {
             println!("[shell] halting");
             halt_forever();
+        }
+        "install" => {
+            if rest.is_empty() {
+                println!("usage: install <device> [--yes]");
+                return;
+            }
+            run_user_program("/bin/install", "/bin/install", rest);
         }
         other => println!("[shell] unknown command: {} (try 'help')", other),
     }

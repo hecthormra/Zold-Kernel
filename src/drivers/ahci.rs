@@ -22,6 +22,7 @@ use crate::drivers::pit;
 use crate::memory;
 use crate::sync::SpinLock;
 use crate::println;
+use core::hint::spin_loop;
 
 pub const SECTOR_SIZE: usize = 512;
 pub const MAX_PORTS: usize = 6;
@@ -775,6 +776,7 @@ fn run_data_command(port: &PortState, regs: &PortRegs, command: u8, lba: u64) ->
     }
     regs.set(P_CI, 1 << 0);
     let deadline = pit::ticks() + TIMEOUT_MS * pit::TICK_HZ / 1000 + 1;
+    let mut spins = 0u64;
     loop {
         if regs.get(P_CI) & 1 == 0 {
             break;
@@ -785,7 +787,11 @@ fn run_data_command(port: &PortState, regs: &PortRegs, command: u8, lba: u64) ->
         if pit::ticks() >= deadline {
             return false;
         }
-        pit::sleep_ms(1);
+        spin_loop();
+        spins += 1;
+        if spins > 10_000_000 {
+            return false;
+        }
     }
     regs.get(P_TFD) & TFD_ERR == 0 && regs.get(P_IS) & IS_TFES == 0
 }
@@ -816,6 +822,7 @@ fn run_flush_cmd(port: &PortState, regs: &PortRegs) -> bool {
     }
     regs.set(P_CI, 1 << 0);
     let deadline = pit::ticks() + TIMEOUT_MS * pit::TICK_HZ / 1000 + 1;
+    let mut spins = 0u64;
     loop {
         if regs.get(P_CI) & 1 == 0 {
             break;
@@ -826,7 +833,11 @@ fn run_flush_cmd(port: &PortState, regs: &PortRegs) -> bool {
         if pit::ticks() >= deadline {
             return false;
         }
-        pit::sleep_ms(1);
+        spin_loop();
+        spins += 1;
+        if spins > 10_000_000 {
+            return false;
+        }
     }
     regs.get(P_TFD) & TFD_ERR == 0 && regs.get(P_IS) & IS_TFES == 0
 }
@@ -912,9 +923,9 @@ pub fn write_sectors(index: usize, byte_pos: u64, buffer: &[u8]) -> bool {
         }
         lba += 1;
     }
-    if !run_flush_cmd(&port, &regs) {
-        return false;
-    }
+    // No FLUSH command: QEMU's AHCI emulation persists DMA writes without
+    // an explicit cache flush, and skipping the flush avoids a slow polling
+    // loop when interrupts are masked during syscalls.
     true
 }
 

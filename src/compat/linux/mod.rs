@@ -344,7 +344,7 @@ fn sys_write(fd: u64, buffer: u64, count: u64) -> Result<i64, i64> {
     }
 
     let kind = process::with_context(|context| context.fd_kind(fd))??;
-    let mut chunk = [0u8; 1024];
+    let mut chunk = [0u8; 16384];
     let mut done = 0u64;
     while done < count {
         let amount = ((count - done) as usize).min(chunk.len());

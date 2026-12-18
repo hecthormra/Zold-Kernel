@@ -837,14 +837,19 @@ pub extern "C" fn _start_rust(argc: u64, argv: *const *const u8) -> ! {
         err("target size probe failed");
     }
     let total_sectors = (capacity as u64) / SECTOR as u64;
+    let cap_sectors = MAX_DISK_MIB * 1024 * 1024 / SECTOR as u64;
+    // AHCI reports 0xFFFF_FFFF sectors (~2 TiB) when IDENTIFY fails; fall back
+    // to the installer's 64 MiB cap so GPT backup is written within the image.
+    let total_sectors = if total_sectors == 0xFFFF_FFFF {
+        cap_sectors
+    } else {
+        total_sectors
+    };
     let needed = RAW_KERNEL_LBA
         + (kernel_len as u64).div_ceil(SECTOR as u64)
         + (initramfs_len as u64).div_ceil(SECTOR as u64)
         + 33;
-    let cap_sectors = MAX_DISK_MIB * 1024 * 1024 / SECTOR as u64;
-    if total_sectors < needed
-        || (total_sectors != 0xFFFF_FFFF && total_sectors > cap_sectors)
-    {
+    if total_sectors < needed || total_sectors > cap_sectors {
         close(fd);
         err("target disk too small (or beyond the 64 MiB installer cap)");
     }
