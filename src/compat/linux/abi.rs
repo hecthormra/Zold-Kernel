@@ -100,7 +100,13 @@ pub const SYS_STATFS: u64 = 137;
 pub const SYS_FSTATFS: u64 = 138;
 pub const SYS_UFS2_FORMAT: u64 = 400;
 pub const SYS_REBOOT: u64 = 169;
-pub const SYS_POWEROFF: u64 = 401;
+
+// Linux reboot(2) command codes.
+pub const LINUX_REBOOT_MAGIC1: u64 = 0xFEE1_DEAD;
+pub const LINUX_REBOOT_MAGIC2: u64 = 0x2812_1969;
+pub const LINUX_REBOOT_CMD_RESTART: u64 = 0x1234_5678;
+pub const LINUX_REBOOT_CMD_HALT: u64 = 0x2263_AD19;
+pub const LINUX_REBOOT_CMD_POWER_OFF: u64 = 0x4321_FEDC;
 
 // ---------------------------------------------------------------------------
 // errno values (returned as negative i64)
@@ -179,7 +185,10 @@ pub const SEEK_CUR: u64 = 1;
 pub const SEEK_END: u64 = 2;
 
 pub const DT_UNKNOWN: u8 = 0;
+pub const DT_FIFO: u8 = 1;
+pub const DT_CHR: u8 = 2;
 pub const DT_DIR: u8 = 4;
+pub const DT_BLK: u8 = 6;
 pub const DT_REG: u8 = 8;
 
 pub const S_IFDIR: u32 = 0o040000;

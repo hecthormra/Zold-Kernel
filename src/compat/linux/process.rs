@@ -173,6 +173,8 @@ enum DescKind {
     Block(BlockDev),
     /// `/dev/null`: reads as EOF, writes are discarded.
     Null,
+    /// `/dev/zero`: reads as infinite zeros, writes are discarded.
+    Zero,
 }
 
 struct Desc {
@@ -1545,14 +1547,14 @@ impl UserContext {
         }
     }
 
-    fn open_null(&mut self, flags: u64) -> Result<u64, i64> {
+    fn open_char(&mut self, kind: DescKind, flags: u64) -> Result<u64, i64> {
         if flags & (O_DIRECTORY | O_CREAT | O_TRUNC) != 0 {
             return Err(EINVAL);
         }
         let id = {
             let mut tables = TABLES.lock();
             tables.alloc_desc(Desc {
-                kind: DescKind::Null,
+                kind,
                 refs: 1,
                 offset: 0,
                 dir_index: 0,
@@ -1609,7 +1611,10 @@ impl UserContext {
             return self.open_block(BlockDev::Sata(port), flags);
         }
         if resolved == "dev/null" {
-            return self.open_null(flags);
+            return self.open_char(DescKind::Null, flags);
+        }
+        if resolved == "dev/zero" {
+            return self.open_char(DescKind::Zero, flags);
         }
         if let Some(node) = proc_resolve(resolved.as_str(), self.pid) {
             return self.open_proc(resolved, node, flags);
@@ -1717,6 +1722,7 @@ impl UserContext {
             DescKind::PipeWrite(_) => FdKind::PipeWrite,
             DescKind::Block(_) => FdKind::Block,
             DescKind::Null => FdKind::Null,
+            DescKind::Zero => FdKind::Char,
         })
     }
 
@@ -1842,6 +1848,11 @@ impl UserContext {
                 Ok(count)
             }
             DescKind::Null => Ok(0),
+            DescKind::Zero => {
+                buffer.fill(0);
+                TABLES.lock().descs[id].offset += buffer.len();
+                Ok(buffer.len())
+            }
             DescKind::ProcFile(data) => {
                 let start = offset.min(data.len());
                 let count = buffer.len().min(data.len() - start);
@@ -1920,7 +1931,7 @@ impl UserContext {
                 TABLES.lock().descs[id].offset += buffer.len();
                 Ok(buffer.len())
             }
-            DescKind::Null => {
+            DescKind::Null | DescKind::Zero => {
                 TABLES.lock().descs[id].offset += buffer.len();
                 Ok(buffer.len())
             }
@@ -1944,7 +1955,7 @@ impl UserContext {
                     desc.offset,
                     drive.sectors().map(|n| (n * 512) as i64).unwrap_or(0),
                 ),
-                DescKind::Null => (false, desc.offset, 0),
+                DescKind::Null | DescKind::Zero => (false, desc.offset, 0),
                 DescKind::ProcFile(data) => (false, desc.offset, data.len() as i64),
                 _ => return Err(ESPIPE),
             }
@@ -2000,6 +2011,14 @@ impl UserContext {
                 *stat = Stat::empty();
                 stat.st_mode = S_IFCHR | 0o666;
                 stat.st_rdev = (1 << 8) | 3;
+                stat.st_nlink = 1;
+                stat.st_blksize = 4096;
+                Ok(())
+            }
+            DescKind::Zero => {
+                *stat = Stat::empty();
+                stat.st_mode = S_IFCHR | 0o666;
+                stat.st_rdev = (1 << 8) | 5;
                 stat.st_nlink = 1;
                 stat.st_blksize = 4096;
                 Ok(())
@@ -2266,7 +2285,23 @@ impl UserContext {
                 d_ino: position as u64 + 1,
                 d_off: position as i64 + 1,
                 d_reclen: record_len as u16,
-                d_type: if *is_dir { DT_DIR } else { DT_REG },
+                d_type: if *is_dir {
+                DT_DIR
+            } else if path == "dev" || path.starts_with("dev/") {
+                let mut node = String::new();
+                node.push_str(path.as_str());
+                if !path.ends_with('/') {
+                    node.push('/');
+                }
+                node.push_str(name.as_str());
+                if root::is_dev_block(node.as_str()) {
+                    DT_BLK
+                } else {
+                    DT_CHR
+                }
+            } else {
+                DT_REG
+            },
             };
             // SAFETY: the header is plain-old-data and the destination slice is
             // large enough for `record_len` bytes.
@@ -2365,7 +2400,7 @@ impl UserContext {
                     revents |= POLLOUT;
                 }
             }
-            DescKind::Block(_) | DescKind::Null => {
+            DescKind::Block(_) | DescKind::Null | DescKind::Zero => {
                 revents |= POLLIN | POLLOUT;
             }
         }

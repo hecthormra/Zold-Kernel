@@ -231,29 +231,53 @@ pub fn halt_forever() -> ! {
     }
 }
 
-/// Power off via ACPI PM1a control register (QEMU and most real hardware).
-/// Falls back to the ISA debug exit port (QEMU `-device isa-debug-exit`),
-/// then to a halt loop.
-pub fn qemu_exit(_success: bool) -> ! {
+/// Power off the machine.
+///
+/// 0x604 is the ACPI PM1a_CNT block *on QEMU's virtual chipset*.  On real
+/// hardware its address comes from the FADT; this kernel does not parse ACPI
+/// yet, so there the write is a no-op and we end in `halt_forever` (CPU
+/// stopped, screen frozen).  The ISA debug-exit port is a QEMU-only helper
+/// enabled with `-device isa-debug-exit` and makes QEMU terminate the VM.
+pub fn poweroff() -> ! {
     // SAFETY: port I/O is privileged; this runs in kernel mode.
     unsafe {
-        // ACPI PM1a_CNT at 0x604 (QEMU default): SLP_TYPa(5) | SLP_EN.
+        disable_interrupts();
+        // QEMU: PM1a_CNT S5 (SLP_TYPa=5, SLP_EN=1).
         asm!("out dx, ax", in("dx") 0x604u16, in("ax") 0x3400u16,
              options(nomem, nostack, preserves_flags));
-        // ISA debug exit (QEMU with -device isa-debug-exit,iobase=0xf4).
+        // QEMU with -device isa-debug-exit,iobase=0xf4,iosize=0x04.
         asm!("out dx, ax", in("dx") 0xF4u16, in("ax") 0x10u16,
              options(nomem, nostack, preserves_flags));
     }
     halt_forever()
 }
 
-/// Reboot via the keyboard controller (8042) reset command.  Falls back to a
-/// triple fault (which resets most BIOS/UEFI virtual machines).
+/// Legacy name used by the kernel bootstrap shell.
+pub fn qemu_exit(_success: bool) -> ! {
+    poweroff()
+}
+
+/// Force a triple fault: load an invalid (empty) IDT and trigger an
+/// interrupt.  With no IDT the CPU cannot deliver the exception, nor the
+/// double fault, so it resets.  This works on BIOS/UEFI VMs and real PCs.
+fn triple_fault() -> ! {
+    // SAFETY: intentionally invalid; this is the last instruction before reset.
+    unsafe {
+        // A null IDTR (limit 0, base 0) makes every interrupt fault.
+        let idt: [u8; 6] = [0; 6];
+        asm!("lidt [{}]", in(reg) idt.as_ptr(), options(nostack));
+        asm!("int 0xff", options(nomem, nostack));
+    }
+    halt_forever()
+}
+
+/// Reboot the machine.  Tries the 8042 keyboard controller reset, then the
+/// modern 0xCF9 reset register, then a triple fault as a last resort.
 pub fn reboot() -> ! {
     // SAFETY: port I/O is privileged; this runs in kernel mode.
     unsafe {
-        // Disable interrupts and wait for the 8042 input buffer to clear.
         disable_interrupts();
+        // 8042: wait for the input buffer to clear, then pulse reset.
         let mut ready = false;
         for _ in 0..100_000 {
             let status: u8;
@@ -267,13 +291,10 @@ pub fn reboot() -> ! {
         if ready {
             asm!("out dx, al", in("dx") 0x64u16, in("al") 0xFEu8, options(nomem, nostack, preserves_flags));
         }
+        // 0xCF9 (CPU reset control, modern PCs): 0x06 = hard reset.
+        asm!("out dx, al", in("dx") 0xCF9u16, in("al") 0x06u8, options(nomem, nostack, preserves_flags));
     }
-    // Fallback: cause a triple fault by firing INT without a valid IDT.
-    // SAFETY: intentionally invalid; this is the last instruction before reset.
-    unsafe {
-        asm!("int 0xff", options(nomem, nostack));
-    }
-    halt_forever()
+    triple_fault()
 }
 
 /// Read a model-specific register.

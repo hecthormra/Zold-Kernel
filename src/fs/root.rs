@@ -205,9 +205,14 @@ pub fn lookup(path: &str) -> Option<Meta> {
         });
     }
     if is_dev_node(path) {
+        let mode = if is_dev_block(path) {
+            ufs2::IFBLK | 0o660
+        } else {
+            ufs2::IFCHR | 0o666
+        };
         return Some(Meta {
             ino: 0,
-            mode: ufs2::IFCHR | 0o666,
+            mode,
             nlink: 1,
             uid: 0,
             gid: 0,
@@ -240,26 +245,58 @@ pub fn find(path: &str) -> Option<(Vec<u8>, u32)> {
     }
 }
 
-/// Synthetic device nodes exposed under `/dev`.  These are synthesized
-/// in-kernel (like `/proc`) and are always present regardless of what is
-/// stored on the UFS2 root filesystem.
+/// Synthetic device nodes exposed under `/dev`.  Character nodes (`null`,
+/// `zero`) are always present; disk nodes appear only when the corresponding
+/// drive responds.  Like `/proc`, these are synthesized in-kernel and do not
+/// live in the UFS2 image.
 pub fn dev_entries() -> Vec<(String, bool)> {
     let mut entries = Vec::new();
     entries.push((String::from("null"), false));
     entries.push((String::from("zero"), false));
-    entries.push((String::from("sda"), false));
-    entries.push((String::from("sdb"), false));
-    entries.push((String::from("sdc"), false));
-    entries.push((String::from("hda"), false));
-    entries.push((String::from("hdb"), false));
+    for port in 0..ahci::present_count() {
+        let mut name = String::from("sd");
+        name.push((b'a' + port as u8) as char);
+        entries.push((name, false));
+    }
+    for drive in [ata::AtaDrive::Master, ata::AtaDrive::Slave] {
+        if ata::info(drive).is_some() {
+            let mut name = String::from("hd");
+            name.push(if drive == ata::AtaDrive::Master { 'a' } else { 'b' });
+            entries.push((name, false));
+        }
+    }
     entries
+}
+
+/// A disk is present at `/dev/sdX` (AHCI port) or `/dev/hdX` (legacy ATA).
+fn dev_disk_present(trimmed: &str) -> bool {
+    if let Some(rest) = trimmed.strip_prefix("dev/sd") {
+        let mut chars = rest.chars();
+        if let (Some(letter), None) = (chars.next(), chars.next()) {
+            let port = (letter as u32).wrapping_sub(b'a' as u32);
+            return port < ahci::present_count() as u32;
+        }
+        return false;
+    }
+    if let Some(rest) = trimmed.strip_prefix("dev/hd") {
+        return match rest {
+            "a" => ata::info(ata::AtaDrive::Master).is_some(),
+            "b" => ata::info(ata::AtaDrive::Slave).is_some(),
+            _ => false,
+        };
+    }
+    false
 }
 
 /// True when `path` refers to a synthesized `/dev` node.
 pub fn is_dev_node(path: &str) -> bool {
     let trimmed = path.trim_matches('/');
-    matches!(trimmed, "dev" | "dev/null" | "dev/zero" | "dev/sda" | "dev/sdb"
-        | "dev/sdc" | "dev/hda" | "dev/hdb")
+    matches!(trimmed, "dev" | "dev/null" | "dev/zero") || dev_disk_present(trimmed)
+}
+
+/// True when `path` refers to a synthesized block device (disk).
+pub fn is_dev_block(path: &str) -> bool {
+    dev_disk_present(path.trim_matches('/'))
 }
 
 pub fn list_dir(path: &str) -> Vec<(String, bool)> {

@@ -65,7 +65,11 @@ pub const SYS_UNLINKAT: u64 = 263;
 pub const SYS_GETDENTS64: u64 = 217;
 pub const SYS_UFS2_FORMAT: u64 = 400;
 pub const SYS_REBOOT: u64 = 169;
-pub const SYS_POWEROFF: u64 = 401;
+pub const LINUX_REBOOT_MAGIC1: u64 = 0xFEE1_DEAD;
+pub const LINUX_REBOOT_MAGIC2: u64 = 0x2812_1969;
+pub const LINUX_REBOOT_CMD_RESTART: u64 = 0x1234_5678;
+pub const LINUX_REBOOT_CMD_HALT: u64 = 0x2263_AD19;
+pub const LINUX_REBOOT_CMD_POWER_OFF: u64 = 0x4321_FEDC;
 
 pub const AT_FDCWD: u64 = (-100i64) as u64;
 pub const AT_REMOVEDIR: u64 = 0x200;
@@ -450,54 +454,48 @@ pub fn getcwd(buffer: &mut [u8]) -> Result<usize, i64> {
 /// Read one line (without the newline) from `fd` into `buffer`.
 /// Returns the number of bytes stored, or 0 at EOF with nothing read.
 pub fn read_line(fd: i64, buffer: &mut [u8]) -> usize {
-    let mut one = [0u8; 1];
-    let mut count = 0usize;
-    loop {
-        let read = read_fd(fd, &mut one);
-        if read <= 0 {
-            break;
-        }
-        let byte = one[0];
-        if byte == b'\n' || byte == b'\r' {
-            if fd == 0 {
-                let _ = write_all(1, b"\n");
-            }
-            break;
-        }
-        // Handle backspace (0x08) and DEL (0x7f)
-        if byte == 0x08 || byte == 0x7f {
-            if count > 0 {
-                count -= 1;
-                if fd == 0 {
-                    // Erase: backspace, space, backspace
-                    let _ = write_all(1, b"\x08 \x08");
-                }
-            }
-            continue;
-        }
-        // Ignore other control chars except tab
-        if byte < 0x20 && byte != b'\t' {
-            continue;
-        }
-        if count < buffer.len() {
-            buffer[count] = byte;
-            count += 1;
-            if fd == 0 {
-                let _ = write_all(1, &one);
-            }
-        }
+    // Delegate line editing (backspace/DEL, echo) to the kernel's canonical
+    // sys_read.  Reading one byte at a time here would give the kernel a
+    // fresh edit buffer per byte and discard backspaces; echoing here too
+    // would double-print every character.
+    let read = read_fd(fd, buffer);
+    if read <= 0 {
+        return 0;
+    }
+    let mut count = read as usize;
+    while count > 0 && (buffer[count - 1] == b'\n' || buffer[count - 1] == b'\r') {
+        count -= 1;
     }
     count
 }
 
-/// Reboot the machine (requires the reboot magic in the first argument).
-pub fn reboot() -> i64 {
-    unsafe { syscall(SYS_REBOOT, 0xFEE1DEAD, 0x28121969, 0x12345678, 0, 0, 0) }
+fn linux_reboot(command: u64) -> i64 {
+    unsafe {
+        syscall(
+            SYS_REBOOT,
+            LINUX_REBOOT_MAGIC1,
+            LINUX_REBOOT_MAGIC2,
+            command,
+            0,
+            0,
+            0,
+        )
+    }
 }
 
-/// Power off the machine (QEMU ISA debug exit).
+/// Reboot the machine.
+pub fn reboot() -> i64 {
+    linux_reboot(LINUX_REBOOT_CMD_RESTART)
+}
+
+/// Power off the machine via the Linux reboot(2) power-off command.
 pub fn poweroff() -> i64 {
-    unsafe { syscall(SYS_POWEROFF, 0, 0, 0, 0, 0, 0) }
+    linux_reboot(LINUX_REBOOT_CMD_POWER_OFF)
+}
+
+/// Halt the machine via the Linux reboot(2) halt command.
+pub fn halt() -> i64 {
+    linux_reboot(LINUX_REBOOT_CMD_HALT)
 }
 
 /// Format a block-device partition as UFS2 and seed it from the initramfs.

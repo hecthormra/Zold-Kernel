@@ -176,8 +176,7 @@ pub fn handle(frame: &mut InterruptFrame) {
         SYS_EXECVE => sys_execve(a1, a2, a3),
         SYS_WAIT4 => sys_wait4(a1 as i64, a2, a3),
         SYS_EXIT | SYS_EXIT_GROUP => process::exit(a1 as i32),
-        SYS_REBOOT => sys_reboot(a1),
-        SYS_POWEROFF => sys_poweroff(),
+        SYS_REBOOT => sys_reboot(a1, a2, a3),
         _ => Err(ENOSYS),
     };
 
@@ -1070,16 +1069,23 @@ fn sys_getrandom(buffer: u64, count: u64, flags: u64) -> Result<i64, i64> {
     Ok(count as i64)
 }
 
-/// Reboot the machine.  `magic1` must be LINUX_REBOOT_MAGIC1.
-fn sys_reboot(magic1: u64) -> Result<i64, i64> {
-    const MAGIC1: u64 = 0xFEE1DEAD;
-    if magic1 != MAGIC1 {
+/// Linux reboot(2).  Requires both magic numbers, CAP_SYS_BOOT (root here),
+/// and a recognised command: restart, halt or power-off.
+fn sys_reboot(magic1: u64, magic2: u64, command: u64) -> Result<i64, i64> {
+    if magic1 != LINUX_REBOOT_MAGIC1 || magic2 != LINUX_REBOOT_MAGIC2 {
         return Err(EINVAL);
     }
-    crate::arch::x86_64::reboot()
-}
-
-/// Power off the machine via QEMU's ISA debug exit port.
-fn sys_poweroff() -> Result<i64, i64> {
-    crate::arch::x86_64::qemu_exit(true)
+    // Only privileged (uid 0) processes may reboot/halt/power-off.
+    let (ruid, euid, _rgid, _egid) =
+        process::with_context(|context| Ok::<_, i64>(context.ids()))??;
+    let _ = ruid;
+    if euid != 0 {
+        return Err(EPERM);
+    }
+    match command {
+        LINUX_REBOOT_CMD_RESTART => crate::arch::x86_64::reboot(),
+        LINUX_REBOOT_CMD_HALT => crate::arch::x86_64::halt_forever(),
+        LINUX_REBOOT_CMD_POWER_OFF => crate::arch::x86_64::poweroff(),
+        _ => Err(EINVAL),
+    }
 }

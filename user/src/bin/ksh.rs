@@ -2044,9 +2044,14 @@ fn run_builtin_pure(shell: &mut Shell, cmd: &SimpleCommand) -> i32 {
             shell.exit_status = code & 0xFF;
             code & 0xFF
         }
-        "poweroff" | "halt" => {
+        "poweroff" => {
             print("ksh: powering off\n");
             zoldrt::poweroff();
+            0
+        }
+        "halt" => {
+            print("ksh: halting\n");
+            zoldrt::halt();
             0
         }
         "reboot" => {
@@ -3577,29 +3582,20 @@ fn execute_text(shell: &mut Shell, input: &[u8]) -> i32 {
 }
 
 fn read_raw_line(fd: i64, buffer: &mut [u8]) -> Option<usize> {
-    let mut count = 0usize;
-    let mut seen = false;
-    loop {
-        let mut one = [0u8; 1];
-        let read = read_fd(fd, &mut one);
-        if read <= 0 {
-            break;
-        }
-        seen = true;
-        let byte = one[0];
-        if count < buffer.len() {
-            buffer[count] = byte;
-            count += 1;
-        }
-        if byte == b'\n' {
-            break;
-        }
+    // Read the whole line in one syscall: the kernel's canonical-mode
+    // sys_read accumulates the edited line between keystrokes (handling
+    // backspace/DEL and echo).  Reading one byte at a time would start a
+    // fresh edit buffer on every read and discard backspaces.
+    let read = read_fd(fd, buffer);
+    if read <= 0 {
+        return None;
     }
-    if seen {
-        Some(count)
-    } else {
-        None
+    let mut count = read as usize;
+    // Strip the trailing newline added by canonical mode.
+    while count > 0 && (buffer[count - 1] == b'\n' || buffer[count - 1] == b'\r') {
+        count -= 1;
     }
+    Some(count)
 }
 
 /// Process-wide shell flavor set at startup (0=ksh, 1=kzsh, 2=kash).
