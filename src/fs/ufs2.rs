@@ -1468,7 +1468,9 @@ impl Ufs {
                 directories += 1;
             } else {
                 let data = entry.data;
-                self.write_file(path, data, 0o644)?;
+                // Use the mode from the tar archive (preserves executable bits).
+                let mode = entry.mode as u16;
+                self.write_file(path, data, mode)?;
                 files += 1;
             }
         }

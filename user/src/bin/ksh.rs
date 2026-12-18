@@ -1763,16 +1763,22 @@ fn apply_redirects(cmd: &SimpleCommand) -> bool {
 
 fn env_refs<'a>(shell: &'a Shell, refs: &mut [&'a str]) -> usize {
     let mut count = 0usize;
+    let mut has_path = false;
     for index in 0..shell.var_count as usize {
         if count >= refs.len().saturating_sub(1) {
             break;
         }
         if shell.var_exported[index] {
-            refs[count] = bytes_to_str(&shell.vars[index][..shell.var_lens[index] as usize]);
+            let entry = bytes_to_str(&shell.vars[index][..shell.var_lens[index] as usize]);
+            if entry.starts_with("PATH=") {
+                has_path = true;
+            }
+            refs[count] = entry;
             count += 1;
         }
     }
-    if shell.var_index("PATH").is_none() && count < refs.len().saturating_sub(1) {
+    // Always ensure PATH is present for child processes.
+    if !has_path && count < refs.len().saturating_sub(1) {
         refs[count] = "PATH=/bin";
         count += 1;
     }
