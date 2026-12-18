@@ -3582,20 +3582,48 @@ fn execute_text(shell: &mut Shell, input: &[u8]) -> i32 {
 }
 
 fn read_raw_line(fd: i64, buffer: &mut [u8]) -> Option<usize> {
-    // Read the whole line in one syscall: the kernel's canonical-mode
-    // sys_read accumulates the edited line between keystrokes (handling
-    // backspace/DEL and echo).  Reading one byte at a time would start a
-    // fresh edit buffer on every read and discard backspaces.
-    let read = read_fd(fd, buffer);
-    if read <= 0 {
-        return None;
+    if fd == 0 {
+        // stdin: the kernel's canonical-mode sys_read accumulates the edited
+        // line between keystrokes (backspace/DEL and echo).  Reading one byte
+        // at a time would start a fresh edit buffer per read and discard
+        // backspaces, so request the whole line in one syscall.
+        let read = read_fd(fd, buffer);
+        if read <= 0 {
+            return None;
+        }
+        let mut count = read as usize;
+        // Canonical mode terminates the line with '\n'.
+        while count > 0 && (buffer[count - 1] == b'\n' || buffer[count - 1] == b'\r') {
+            count -= 1;
+        }
+        return Some(count);
     }
-    let mut count = read as usize;
-    // Strip the trailing newline added by canonical mode.
-    while count > 0 && (buffer[count - 1] == b'\n' || buffer[count - 1] == b'\r') {
-        count -= 1;
+    // Script files: read exactly one line at a time.  A bulk read here would
+    // swallow several lines (and their '#...' comments) into a single
+    // command block, breaking the parser.
+    let mut count = 0usize;
+    let mut seen = false;
+    loop {
+        let mut one = [0u8; 1];
+        let read = read_fd(fd, &mut one);
+        if read <= 0 {
+            break;
+        }
+        seen = true;
+        let byte = one[0];
+        if count < buffer.len() {
+            buffer[count] = byte;
+            count += 1;
+        }
+        if byte == b'\n' {
+            break;
+        }
     }
-    Some(count)
+    if seen {
+        Some(count)
+    } else {
+        None
+    }
 }
 
 /// Process-wide shell flavor set at startup (0=ksh, 1=kzsh, 2=kash).
