@@ -189,7 +189,7 @@ fn run_user_program(display: &str, path: &str, rest: &str) {
         args.push("/bin/kpkg");
     }
     args.extend(rest.split_whitespace());
-    match crate::compat::linux::process::run(path, &args) {
+    match crate::compat::linux::process::run_with_env(path, &args, &["PATH=/bin"]) {
         Ok(status) => println!("[shell] {} exited with status {}", display, status),
         Err(error) => println!("[shell] cannot run {}: {:?}", display, error),
     }

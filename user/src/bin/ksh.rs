@@ -3705,7 +3705,7 @@ fn init_shell(argc: u64, argv: *const *const u8, envp: *const *const u8) -> Shel
         }
         // Import silently; if the inherited environment has more entries
         // than the table holds, warn exactly once instead of once per name.
-        if !shell.set_var_entry_inner(entry.as_bytes(), true, false) && !env_overflow_warned {
+        if !shell.set_var_entry_inner(entry.as_bytes(), true, true) && !env_overflow_warned {
             env_overflow_warned = true;
             eprint("ksh: warning: inherited environment has more than 64 variables; extras ignored\n");
         }

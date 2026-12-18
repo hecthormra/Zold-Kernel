@@ -32,6 +32,9 @@ if [ $# -gt 0 ]; then
     shift
 fi
 
+# Ensure core utilities are in PATH for build/package scripts.
+export PATH=/bin
+
 KPKG_REPO=${KPKG_REPO:-/kports}
 KPKG_CACHE=${KPKG_CACHE:-/var/cache/kpkg}
 KPKG_WORK=${KPKG_WORK:-/var/tmp/kpkg}
@@ -262,6 +265,7 @@ fi
 
 # --- build / install: run build.sh and package.sh ---------------------------
 if [ "$cmd" = build ] || [ "$cmd" = install ]; then
+    export PATH=/bin
     rm -rf "$builddir" "$pkgdir"
     mkdir -p "$builddir" "$pkgdir" || exit 1
     prefix=$KPKG_PREFIX
