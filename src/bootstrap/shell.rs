@@ -53,6 +53,8 @@ pub fn execute(line: &str) {
             println!("  kpkg [args...]  run the shell-script package manager");
             println!("  usbinfo         UHCI controller and HID device state");
             println!("  halt            stop the kernel");
+            println!("  poweroff        power off the VM (QEMU debug exit)");
+            println!("  reboot          reboot the machine");
             println!("  install <dev> [--yes]   instalar rootfs UFS2 em disco (ex: install /dev/sda --yes)");
         }
         "version" => {
@@ -171,6 +173,14 @@ pub fn execute(line: &str) {
         "halt" => {
             println!("[shell] halting");
             halt_forever();
+        }
+        "poweroff" => {
+            println!("[shell] powering off");
+            crate::arch::x86_64::qemu_exit(true);
+        }
+        "reboot" => {
+            println!("[shell] rebooting");
+            crate::arch::x86_64::reboot();
         }
         "install" => {
             if rest.is_empty() {

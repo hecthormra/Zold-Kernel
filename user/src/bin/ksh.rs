@@ -1860,7 +1860,7 @@ fn is_builtin_name(name: &str) -> bool {
         name,
         ":" | "true" | "false" | "echo" | "pwd" | "cd" | "chdir" | "exit" | "export"
             | "unset" | "set" | "shift" | "return" | "test" | "[" | "read" | "help"
-            | "version" | "jail" | "chroot"
+            | "version" | "jail" | "chroot" | "poweroff" | "reboot" | "halt"
     )
 }
 
@@ -2044,6 +2044,16 @@ fn run_builtin_pure(shell: &mut Shell, cmd: &SimpleCommand) -> i32 {
             shell.exit_status = code & 0xFF;
             code & 0xFF
         }
+        "poweroff" | "halt" => {
+            print("ksh: powering off\n");
+            zoldrt::poweroff();
+            0
+        }
+        "reboot" => {
+            print("ksh: rebooting\n");
+            zoldrt::reboot();
+            0
+        }
         "export" => {
             if args.len() == 1 {
                 for index in 0..shell.var_count as usize {
@@ -2185,7 +2195,7 @@ fn run_builtin_pure(shell: &mut Shell, cmd: &SimpleCommand) -> i32 {
             0
         }
         "help" => {
-            print("ksh builtins: cd chdir echo pwd exit export unset set shift return\n");
+            print("ksh builtins: cd chdir echo pwd exit export unset set shift return poweroff reboot halt\n");
             print("  test [ read true false : help version jail chroot . source eval exec run\n");
             print("external commands are searched in /bin; scripts ending in ENOEXEC run under /bin/ksh.\n");
             0

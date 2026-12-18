@@ -55,6 +55,8 @@ const DT_DIR: u8 = 4;
 pub const IFMT: u16 = 0o170000;
 pub const IFREG: u16 = 0o100000;
 pub const IFDIR: u16 = 0o040000;
+pub const IFCHR: u16 = 0o020000;
+pub const IFBLK: u16 = 0o060000;
 
 const FS_UFS2_MAGIC: u32 = 0x1954_0119;
 const CG_MAGIC: u32 = 0x0009_0255;

@@ -176,6 +176,8 @@ pub fn handle(frame: &mut InterruptFrame) {
         SYS_EXECVE => sys_execve(a1, a2, a3),
         SYS_WAIT4 => sys_wait4(a1 as i64, a2, a3),
         SYS_EXIT | SYS_EXIT_GROUP => process::exit(a1 as i32),
+        SYS_REBOOT => sys_reboot(a1),
+        SYS_POWEROFF => sys_poweroff(),
         _ => Err(ENOSYS),
     };
 
@@ -1066,4 +1068,18 @@ fn sys_getrandom(buffer: u64, count: u64, flags: u64) -> Result<i64, i64> {
         done += amount as u64;
     }
     Ok(count as i64)
+}
+
+/// Reboot the machine.  `magic1` must be LINUX_REBOOT_MAGIC1.
+fn sys_reboot(magic1: u64) -> Result<i64, i64> {
+    const MAGIC1: u64 = 0xFEE1DEAD;
+    if magic1 != MAGIC1 {
+        return Err(EINVAL);
+    }
+    crate::arch::x86_64::reboot()
+}
+
+/// Power off the machine via QEMU's ISA debug exit port.
+fn sys_poweroff() -> Result<i64, i64> {
+    crate::arch::x86_64::qemu_exit(true)
 }

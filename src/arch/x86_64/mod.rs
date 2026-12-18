@@ -231,6 +231,51 @@ pub fn halt_forever() -> ! {
     }
 }
 
+/// Power off via ACPI PM1a control register (QEMU and most real hardware).
+/// Falls back to the ISA debug exit port (QEMU `-device isa-debug-exit`),
+/// then to a halt loop.
+pub fn qemu_exit(_success: bool) -> ! {
+    // SAFETY: port I/O is privileged; this runs in kernel mode.
+    unsafe {
+        // ACPI PM1a_CNT at 0x604 (QEMU default): SLP_TYPa(5) | SLP_EN.
+        asm!("out dx, ax", in("dx") 0x604u16, in("ax") 0x3400u16,
+             options(nomem, nostack, preserves_flags));
+        // ISA debug exit (QEMU with -device isa-debug-exit,iobase=0xf4).
+        asm!("out dx, ax", in("dx") 0xF4u16, in("ax") 0x10u16,
+             options(nomem, nostack, preserves_flags));
+    }
+    halt_forever()
+}
+
+/// Reboot via the keyboard controller (8042) reset command.  Falls back to a
+/// triple fault (which resets most BIOS/UEFI virtual machines).
+pub fn reboot() -> ! {
+    // SAFETY: port I/O is privileged; this runs in kernel mode.
+    unsafe {
+        // Disable interrupts and wait for the 8042 input buffer to clear.
+        disable_interrupts();
+        let mut ready = false;
+        for _ in 0..100_000 {
+            let status: u8;
+            asm!("in al, dx", out("al") status, in("dx") 0x64u16, options(nomem, nostack, preserves_flags));
+            if status & 0x02 == 0 {
+                ready = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if ready {
+            asm!("out dx, al", in("dx") 0x64u16, in("al") 0xFEu8, options(nomem, nostack, preserves_flags));
+        }
+    }
+    // Fallback: cause a triple fault by firing INT without a valid IDT.
+    // SAFETY: intentionally invalid; this is the last instruction before reset.
+    unsafe {
+        asm!("int 0xff", options(nomem, nostack));
+    }
+    halt_forever()
+}
+
 /// Read a model-specific register.
 #[inline]
 pub unsafe fn rdmsr(msr: u32) -> u64 {

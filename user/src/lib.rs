@@ -64,6 +64,8 @@ pub const SYS_MKDIRAT: u64 = 258;
 pub const SYS_UNLINKAT: u64 = 263;
 pub const SYS_GETDENTS64: u64 = 217;
 pub const SYS_UFS2_FORMAT: u64 = 400;
+pub const SYS_REBOOT: u64 = 169;
+pub const SYS_POWEROFF: u64 = 401;
 
 pub const AT_FDCWD: u64 = (-100i64) as u64;
 pub const AT_REMOVEDIR: u64 = 0x200;
@@ -457,14 +459,45 @@ pub fn read_line(fd: i64, buffer: &mut [u8]) -> usize {
         }
         let byte = one[0];
         if byte == b'\n' || byte == b'\r' {
+            if fd == 0 {
+                let _ = write_all(1, b"\n");
+            }
             break;
+        }
+        // Handle backspace (0x08) and DEL (0x7f)
+        if byte == 0x08 || byte == 0x7f {
+            if count > 0 {
+                count -= 1;
+                if fd == 0 {
+                    // Erase: backspace, space, backspace
+                    let _ = write_all(1, b"\x08 \x08");
+                }
+            }
+            continue;
+        }
+        // Ignore other control chars except tab
+        if byte < 0x20 && byte != b'\t' {
+            continue;
         }
         if count < buffer.len() {
             buffer[count] = byte;
             count += 1;
+            if fd == 0 {
+                let _ = write_all(1, &one);
+            }
         }
     }
     count
+}
+
+/// Reboot the machine (requires the reboot magic in the first argument).
+pub fn reboot() -> i64 {
+    unsafe { syscall(SYS_REBOOT, 0xFEE1DEAD, 0x28121969, 0x12345678, 0, 0, 0) }
+}
+
+/// Power off the machine (QEMU ISA debug exit).
+pub fn poweroff() -> i64 {
+    unsafe { syscall(SYS_POWEROFF, 0, 0, 0, 0, 0, 0) }
 }
 
 /// Format a block-device partition as UFS2 and seed it from the initramfs.

@@ -2022,6 +2022,21 @@ impl UserContext {
 
     pub fn stat_path(&mut self, path: &str, stat: &mut Stat) -> Result<(), i64> {
         let resolved = self.resolve(path);
+        if resolved == "dev" {
+            *stat = Stat::empty();
+            stat.st_mode = S_IFDIR | 0o755;
+            stat.st_nlink = 2;
+            stat.st_blksize = 4096;
+            return Ok(());
+        }
+        if resolved == "dev/zero" {
+            *stat = Stat::empty();
+            stat.st_mode = S_IFCHR | 0o666;
+            stat.st_rdev = (1 << 8) | 5;
+            stat.st_nlink = 1;
+            stat.st_blksize = 4096;
+            return Ok(());
+        }
         if resolved == "dev/hda" || resolved == "dev/hdb" || resolved == "dev/null"
             || sata_port(&resolved).is_some()
         {
@@ -2226,7 +2241,9 @@ impl UserContext {
                 _ => return Err(ENOTDIR),
             }
         };
-        let entries = if path == "proc" {
+        let entries = if path == "dev" {
+            root::dev_entries()
+        } else if path == "proc" {
             proc_root_entries(&proc_snapshot())
         } else if path.starts_with("proc/") {
             // A per-process directory (numeric pid or `self`).

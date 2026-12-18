@@ -192,6 +192,29 @@ fn fallback_meta(path: &str) -> Option<Meta> {
 
 /// Metadata for `path`, or `None` when it does not exist.
 pub fn lookup(path: &str) -> Option<Meta> {
+    let trimmed = path.trim_matches('/');
+    if trimmed == "dev" {
+        return Some(Meta {
+            ino: 0,
+            mode: ufs2::IFDIR | 0o755,
+            nlink: 2,
+            uid: 0,
+            gid: 0,
+            size: 0,
+            blocks: 0,
+        });
+    }
+    if is_dev_node(path) {
+        return Some(Meta {
+            ino: 0,
+            mode: ufs2::IFCHR | 0o666,
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            size: 0,
+            blocks: 0,
+        });
+    }
     if is_mounted() {
         with_fs(|fs| fs.lookup_meta(path)).flatten()
     } else {
@@ -217,7 +240,33 @@ pub fn find(path: &str) -> Option<(Vec<u8>, u32)> {
     }
 }
 
+/// Synthetic device nodes exposed under `/dev`.  These are synthesized
+/// in-kernel (like `/proc`) and are always present regardless of what is
+/// stored on the UFS2 root filesystem.
+pub fn dev_entries() -> Vec<(String, bool)> {
+    let mut entries = Vec::new();
+    entries.push((String::from("null"), false));
+    entries.push((String::from("zero"), false));
+    entries.push((String::from("sda"), false));
+    entries.push((String::from("sdb"), false));
+    entries.push((String::from("sdc"), false));
+    entries.push((String::from("hda"), false));
+    entries.push((String::from("hdb"), false));
+    entries
+}
+
+/// True when `path` refers to a synthesized `/dev` node.
+pub fn is_dev_node(path: &str) -> bool {
+    let trimmed = path.trim_matches('/');
+    matches!(trimmed, "dev" | "dev/null" | "dev/zero" | "dev/sda" | "dev/sdb"
+        | "dev/sdc" | "dev/hda" | "dev/hdb")
+}
+
 pub fn list_dir(path: &str) -> Vec<(String, bool)> {
+    let trimmed = path.trim_matches('/');
+    if trimmed == "dev" {
+        return dev_entries();
+    }
     if is_mounted() {
         with_fs(|fs| fs.list_dir(path))
             .and_then(|result| result.ok())

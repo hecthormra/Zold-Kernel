@@ -99,6 +99,8 @@ pub const SYS_FCHMOD: u64 = 91;
 pub const SYS_STATFS: u64 = 137;
 pub const SYS_FSTATFS: u64 = 138;
 pub const SYS_UFS2_FORMAT: u64 = 400;
+pub const SYS_REBOOT: u64 = 169;
+pub const SYS_POWEROFF: u64 = 401;
 
 // ---------------------------------------------------------------------------
 // errno values (returned as negative i64)
