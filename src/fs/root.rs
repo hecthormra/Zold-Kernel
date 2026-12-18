@@ -13,6 +13,7 @@
 //! The UFS2 image currently lives in RAM (`RamDisk`, backed by a heap
 //! buffer).  The next milestone moves it to a real AHCI/ATA partition.
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 

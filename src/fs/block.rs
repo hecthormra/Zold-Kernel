@@ -5,6 +5,7 @@
 //! * a `RamDisk` owning a `Vec<u8>` (tests and the initramfs fallback), and
 //! * the real AHCI/ATA disk drivers (`AhciDisk`, `AtaDisk`).
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use crate::drivers::{ahci, ata};

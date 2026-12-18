@@ -1458,10 +1458,13 @@ impl Ufs {
         let mut directories = 0u64;
         for entry in entries {
             let path = &entry.name;
-            if path.ends_with('/') {
+            let trimmed = path.trim_matches('/');
+            if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+                continue;
+            }
+            if entry.is_dir {
                 // Directory entry.
-                let dir = path.trim_end_matches('/');
-                self.mkdir_p(dir, 0o755)?;
+                self.mkdir_p(path, 0o755)?;
                 directories += 1;
             } else {
                 let data = entry.data;

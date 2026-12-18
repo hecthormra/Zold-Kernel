@@ -27,6 +27,7 @@ use crate::interrupts::InterruptFrame;
 use crate::memory;
 use crate::memory::frame::PhysFrame;
 use crate::sync::SpinLock;
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
