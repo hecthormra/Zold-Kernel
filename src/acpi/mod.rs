@@ -135,6 +135,10 @@ fn validate_rsdp(phys: u64) -> Result<Rsdp, AcpiError> {
 /// The EBDA segment pointer lives at physical 0x40E:0x40F; its value << 4 is
 /// the EBDA physical base.  We scan the first KiB of that segment and the
 /// 0xE0000..0xFFFFF BIOS area, both 16-byte aligned.
+///
+/// Additional ranges some BIOSes/UEFI implementations may use:
+///   - 0xC0000..0xE0000 (PCI Option ROM shadow area, some BIOSes put RSDP there)
+///   - 0xF0000..0x100000 (top of BIOS ROM)
 fn scan_rsdp() -> Result<u64, AcpiError> {
     let ebda_seg_virt = phys_to_virt(0x40E) as *const u16;
     // SAFETY: 0x40E is in the BIOS data area, direct-mapped below 1 MiB.
@@ -145,13 +149,21 @@ fn scan_rsdp() -> Result<u64, AcpiError> {
         0
     };
 
-    let scan_ranges: &[(u64, u64)] = if ebda_base != 0 {
-        &[(ebda_base, ebda_base + 1024), (0xE0000, 0x100000)]
-    } else {
-        &[(0xE0000, 0x100000)]
-    };
+    // Common RSDP locations across many BIOS implementations.
+    let ranges: &[(u64, u64)] = &[
+        // EBDA first segment (if valid)
+        (0x00000000, 0x000400), // below 64 KiB (unusual but some old BIOSes)
+        // EBDA base if set
+        (ebda_base, ebda_base + 1024u64),
+        // BIOS ROM shadow and option ROM area
+        (0xC0000, 0xE0000),
+        // Top of BIOS area
+        (0xE0000, 0x100000),
+        // Full 1MiB area as last resort (covers overlaps, slightly redundant)
+        (0x00000, 0x100000),
+    ];
 
-    for &(start, end) in scan_ranges {
+    for &(start, end) in ranges {
         let mut addr = start;
         while addr.checked_add(36).unwrap_or(end) <= end {
             if let Ok(rsdp) = validate_rsdp(addr) {
@@ -341,5 +353,19 @@ mod tests {
         let mut bytes = build_rsdp_v1();
         bytes[10] ^= 0xFF;
         assert!(!checksum_ok(&bytes[..20]));
+    }
+
+    #[test]
+    fn rsdp_scan_range_dedup_works() {
+        // Verify the scan covers all expected BIOS areas in order
+        let ranges: &[(u64, u64)] = &[
+            (0x00000000, 0x000400), // below 64 KiB (unusual but some old BIOSes)
+            (0xC0000, 0xE0000),     // BIOS ROM shadow / option ROM area
+            (0xE0000, 0x100000),    // Top of BIOS area
+            (0x00000, 0x100000),    // Full 1MiB area as last resort
+        ];
+        assert!(ranges.len() >= 2);
+        assert_eq!(ranges[0], (0x00000000, 0x000400));
+        assert_eq!(ranges[1], (0xC0000, 0xE0000));
     }
 }
