@@ -585,6 +585,32 @@ pub fn timer_tick(frame: &mut InterruptFrame) -> bool {
     cooperative_yield(frame)
 }
 
+/// True when the current process has a pending, unblocked signal.  Used by
+/// blocking syscalls (pipe read/write, ...) to return EINTR instead of
+/// waiting forever when a signal arrives.
+pub fn has_pending_signal() -> bool {
+    let me = current_pid();
+    if me == 0 {
+        return false;
+    }
+    let ctx = match proc_table_find(me) {
+        Some(c) => c,
+        None => return false,
+    };
+    let pending = ctx.sig_pending & !ctx.sig_mask;
+    pending != 0
+}
+
+/// `wait_for_interrupt_or_signal`: sti/hlt/cli then report whether a signal
+/// is pending for the current process.  Blocking syscalls use this to wake
+/// up and return EINTR when a signal arrives.
+pub fn wait_for_interrupt_or_signal() -> bool {
+    unsafe {
+        core::arch::asm!("sti; hlt; cli", options(nomem, nostack, preserves_flags));
+    }
+    has_pending_signal()
+}
+
 /// `clone(flags, stack, ptid, ctid, tls)`: create a new process that shares
 /// parts of the parent's execution context according to `flags`.  On success,
 /// the child starts with `rax = 0`; the parent gets the child's pid in `rax`.
@@ -2730,7 +2756,9 @@ impl UserContext {
                         return Ok(0);
                     }
                 }
-                wait_for_interrupt();
+                if wait_for_interrupt_or_signal() {
+                    return Err(EINTR);
+                }
             },
             _ => Err(EBADF),
         }
@@ -2752,7 +2780,9 @@ impl UserContext {
                 let space = PIPE_CAPACITY.saturating_sub(pipe_buf.len());
                 if space == 0 {
                     drop(tables);
-                    wait_for_interrupt();
+                    if wait_for_interrupt_or_signal() {
+                        return Err(EINTR);
+                    }
                     continue;
                 }
                 let count = buffer.len().min(space);
