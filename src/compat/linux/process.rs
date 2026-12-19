@@ -577,6 +577,12 @@ pub fn cooperative_yield(frame: &mut InterruptFrame) -> bool {
     gdt::set_kernel_stack(next.kernel_stack_top);
     super::set_fs_base(next.fs_base);
 
+    // Deliver any pending, unblocked signal before returning to user mode for
+    // the next process.  This ensures signals sent while a process was not
+    // running are handled promptly after preemption, not deferred until its
+    // next syscall.
+    let _ = deliver_pending_signals(frame);
+
     true
 }
 
