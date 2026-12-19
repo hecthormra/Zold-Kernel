@@ -1289,7 +1289,12 @@ impl UserContext {
     }
 
     fn map_stack(&mut self) -> Result<(), ProcessError> {
-        for page in (STACK_BOTTOM..USER_STACK_TOP).step_by(PAGE_SIZE as usize) {
+        // Leave the page at STACK_BOTTOM intentionally unmapped as a user
+        // stack guard page: any overflow past the bottom of the mapped
+        // stack hits a not-present page and terminates the process in
+        // ring 3 (SIGSEGV-like) instead of corrupting adjacent memory.
+        paging::register_guard_page(STACK_BOTTOM, paging::GUARD_KIND_STACK);
+        for page in (STACK_BOTTOM + PAGE_SIZE..USER_STACK_TOP).step_by(PAGE_SIZE as usize) {
             self.ensure_page(page, true)?;
         }
         Ok(())

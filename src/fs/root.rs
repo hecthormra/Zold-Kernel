@@ -10,8 +10,11 @@
 //! UFS2 image is authoritative; deleted files do not reappear from the
 //! archive.
 //!
-//! The UFS2 image currently lives in RAM (`RamDisk`, backed by a heap
-//! buffer).  The next milestone moves it to a real AHCI/ATA partition.
+//! The UFS2 image is formatted on either a real AHCI/ATA partition (found
+//! via GPT) or, falling back, an in-RAM `RamDisk` backed by a heap buffer.
+//! The next milestone makes the in-guest `install` write a UFS2 root
+//! partition so the kernel can root on disk instead of seeding from the
+//! initramfs archive.
 
 use alloc::boxed::Box;
 use alloc::string::String;

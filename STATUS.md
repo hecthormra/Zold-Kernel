@@ -1,6 +1,6 @@
 # Zold-Kernel — Status Report
 
-Generated: Mon Dec 14 2026; updated Wed Dec 16 2026
+Generated: Mon Dec 14 2026; updated Sat Dec 19 2026
 Project: ZoldOS bootstrap kernel (freestanding x86_64, Rust)
 Current version: 0.1.0 (Cargo.toml)
 
@@ -171,7 +171,7 @@ backed by implemented source:
 | AHCI/SATA block driver (polled, 1 sector/cmd, no NCQ/IRQ) | Implemented + tested | `src/drivers/ahci.rs` (PCI probe, ABAR MMIO, COMRESET, IDENTIFY, READ/WRITE DMA EXT, FLUSH); ports `/dev/sda`..`/dev/sdf` |
 | Block device fds `/dev/hda`, `/dev/hdb`, `/dev/sd`..`/dev/sdf`, `/dev/null` | Implemented + tested | `src/compat/linux/process.rs` (`DescKind::Block`; IDE major 3, SATA major 8; root-only writes) |
 | In-guest direct disk installer (hybrid GPT+MBR) | Implemented + tested | `user/src/bin/install.rs`, `scripts/make-install-payloads.py` |
-| BIOS+UEFI hybrid ISO | Implemented (BIOS works, UEFI packaging broken) | `scripts/iso-hybrid.sh` |
+| BIOS+UEFI hybrid ISO | Implemented + tested | `scripts/iso-hybrid.sh` (efi-smoke PASS under OVMF) |
 | Polled UHCI USB + HID keyboard/mouse | Implemented | `src/drivers/usb.rs` |
 | Framebuffer console (GOP) + mouse cursor | Implemented | `src/drivers/fb.rs` |
 | BSP Local APIC timer (100 Hz, vector 0x30) | Implemented + tested | `CHANGELOG.md`, xAPIC MMIO (seen in boot log) |
@@ -199,7 +199,8 @@ backed by implemented source:
    reads stage2 via ATA PIO on `0x1F0`, absent on SATA-only; UEFI path works.
 
 6. **No general VFS layer.** File operations route through UFS2 root only;
-   the only device nodes are `/dev/hda`, `/dev/hdb` and `/dev/null`.
+   the only device nodes are `/dev/null`, `/dev/zero`, `/dev/sda`..`/dev/sdf`
+   (AHCI) and `/dev/hda`/`/dev/hdb` (legacy ATA).
 
 7. **No networking** (not even loopback).
 
@@ -252,7 +253,9 @@ backed by implemented source:
 - [x] ATA PIO LBA28 driver + `/dev/hda`/`/dev/hdb` block fds + `/dev/null`
 - [x] AHCI/SATA driver + `/dev/sda`..`/dev/sdf` block fds
 - [x] In-guest direct disk installer (hybrid BIOS+UEFI GPT disk)
-- [ ] In-kernel partition table parsing
+- [x] In-kernel partition table parsing (`src/fs/gpt.rs`: protective MBR +
+      primary header + entry array, `PartitionDevice`, `find_zold_root`,
+      `first()` fallback; unit-tested in RAM)
 - [ ] General VFS layer + device files
 
 ### Phase 4 — Scheduling & SMP
@@ -268,6 +271,7 @@ backed by implemented source:
 
 ## Immediate next step
 
-Phase 3 remainder: AHCI/SATA driver and in-kernel GPT parsing so the kernel
-can root on the installed disk instead of in-RAM UFS2; or Phase 2 guard
-pages. Hybrid ISO UEFI boot and direct disk install both verified.
+Phase 2 hardening: add user-stack guard pages, then per-process CR3
+switching / address spaces.  (In-kernel GPT parsing and `mount_from_disk`
+are done; rooting on an on-disk UFS2 partition additionally needs the
+in-guest `install` to format a UFS2 root partition — future work.)
