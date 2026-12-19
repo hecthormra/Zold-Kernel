@@ -44,6 +44,44 @@ pub enum FadtError {
     Truncated,
 }
 
+/// Scan the BIOS memory area (0xE0000..0xFFFFF) directly for a FACP
+/// signature, 16-byte aligned, with a valid checksum.  Used as a fallback
+/// when the RSDP's descriptor table does not list the FADT.
+pub fn scan_for_fadt() -> Result<Fadt, FadtError> {
+    let mut addr: u64 = 0xE0000;
+    while addr.checked_add(36).unwrap_or(0x100000) <= 0x100000u64 {
+        if let Ok(fadt) = try_fadt_at(addr) {
+            return Ok(fadt);
+        }
+        addr += 16;
+    }
+    Err(FadtError::NotFound)
+}
+
+/// Try to parse a FADT at physical address `addr`.
+fn try_fadt_at(addr: u64) -> Result<Fadt, FadtError> {
+    let virt = crate::boot::phys_to_virt(addr) as *const u8;
+    // SAFETY: BIOS area is direct-mapped below 1 MiB.
+    let bytes = unsafe { core::slice::from_raw_parts(virt, 36) };
+    if bytes[..4] != *b"FACP" {
+        return Err(FadtError::NotFound);
+    }
+    let length = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    if length < 24 || length > 36 {
+        return Err(FadtError::NotFound);
+    }
+    let full = unsafe { core::slice::from_raw_parts(virt, length) };
+    // Checksum: sum of all `length` bytes must be zero.
+    let mut sum: u8 = 0;
+    for &b in full {
+        sum = sum.wrapping_add(b);
+    }
+    if sum != 0 {
+        return Err(FadtError::BadSignature);
+    }
+    parse_fadt_bytes(full)
+}
+
 /// Locate the FADT via the RSDP's descriptor table and parse the fields we
 /// need.  Revision 2+ tables use the 64-bit X_* fields; older tables fall
 /// back to the 32-bit ones.

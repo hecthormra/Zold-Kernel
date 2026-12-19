@@ -252,7 +252,10 @@ pub fn poweroff() -> ! {
     // path on systems without usable ACPI tables.
     let acpi_worked = crate::acpi::attempt_power_off();
 
-    if !acpi_worked {
+    if acpi_worked {
+        crate::println!("[acpi] power-off initiated via ACPI PM1 registers");
+    } else {
+        crate::println!("[acpi] ACPI power-off unavailable, using QEMU fallback");
         // QEMU: PM1a_CNT S5 (SLP_TYPa=5, SLP_EN=1).
         unsafe {
             asm!("out dx, ax", in("dx") 0x604u16, in("ax") 0x3400u16,

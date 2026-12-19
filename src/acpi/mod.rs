@@ -168,7 +168,13 @@ pub fn attempt_power_off() -> bool {
     };
     let fadt = match crate::acpi::fadt::find_fadt(rsdp) {
         Ok(f) => f,
-        Err(_) => return false,
+        // Fallback: scan the BIOS area directly for a FACP signature when the
+        // descriptor table path fails (some QEMU/BIOS revisions provide an
+        // RSDP whose RSDT does not list the FADT).
+        Err(_) => match crate::acpi::fadt::scan_for_fadt() {
+            Ok(f) => f,
+            Err(_) => return false,
+        },
     };
     let s5 = match crate::acpi::dsdt::parse_s5(&fadt) {
         Ok(s) => s,
