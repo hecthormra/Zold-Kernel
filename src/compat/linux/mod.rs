@@ -115,7 +115,15 @@ pub fn handle(frame: &mut InterruptFrame) {
         SYS_READV => sys_readv(a1, a2, a3),
         SYS_WRITEV => sys_writev(a1, a2, a3),
         SYS_ACCESS => sys_access(a1, a2),
-        SYS_SCHED_YIELD => Ok(0),
+        SYS_SCHED_YIELD => {
+            // `sys_yield` performs a cooperative context switch by rewriting
+            // `frame` in place.  When it returns true, the frame now belongs
+            // to the next process and we must not clobber its registers.
+            if process::sys_yield(frame) {
+                return;
+            }
+            Ok(0)
+        }
         SYS_MADVISE => Ok(0),
         SYS_NANOSLEEP => sys_nanosleep(a1, a2),
         SYS_GETPID | SYS_GETTID => sys_getpid(),

@@ -17,7 +17,7 @@ use super::elf::{self, ElfError, ElfImage};
 use crate::arch::x86_64::paging::{
     self, PageTableError, PTE_NO_EXECUTE, PTE_PRESENT, PTE_USER, PTE_WRITABLE,
 };
-use crate::arch::x86_64::{enter_user_mode, enter_user_regs, exit_user_mode, UserRegs};
+use crate::arch::x86_64::{enter_user_mode, enter_user_regs, exit_user_mode, gdt, UserRegs};
 use crate::boot::phys_to_virt;
 use crate::drivers::{ahci, ata, pit};
 use crate::fs::{initramfs, root};
@@ -58,6 +58,20 @@ pub const PERM_WRITE: u32 = 2;
 pub const PERM_READ: u32 = 4;
 /// Exit code used to hand control back to the loader loop after fork/exec.
 const LOADER_SENTINEL: i32 = -1_000_000_000;
+
+/// Lifecycle state of a user process.
+///
+/// * `Ready` — eligible to run; waiting for the scheduler to pick it.
+/// * `Running` — currently executing in ring 3 (only one at a time).
+/// * `Blocked` — waiting on an event (pipe, wait4, …); not eligible to run.
+/// * `Zombie` — terminated; its exit status is pending collection by its parent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessState {
+    Ready,
+    Running,
+    Blocked,
+    Zombie,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProcessError {
@@ -329,6 +343,227 @@ struct ProcInfo {
 
 static PROCS: SpinLock<Vec<ProcInfo>> = SpinLock::new(Vec::new());
 
+/// Size of each process's private kernel stack (used as TSS.RSP0).
+pub const KERNEL_STACK_SIZE: usize = 32 * 1024;
+
+/// Allocate a private kernel stack for a process.  Returns the stack top
+/// address (highest byte), suitable for programming into TSS.RSP0.
+pub fn alloc_kernel_stack() -> Result<u64, ProcessError> {
+    let pages = KERNEL_STACK_SIZE / PAGE_SIZE as usize;
+    let mut first_phys: Option<u64> = None;
+    let mut last_phys: Option<u64> = None;
+    for _ in 0..pages {
+        let frame = memory::allocate_frame().ok_or(ProcessError::OutOfMemory)?;
+        let phys = frame.start_address();
+        if first_phys.is_none() {
+            first_phys = Some(phys);
+        }
+        last_phys = Some(phys);
+        // SAFETY: freshly allocated frame, direct-mapped, exclusively ours.
+        unsafe {
+            core::ptr::write_bytes(phys_to_virt(phys) as *mut u8, 0, PAGE_SIZE as usize);
+        }
+    }
+    // The stack grows down; the top is one page past the last allocated page.
+    let top = last_phys.expect("at least one page") + PAGE_SIZE;
+    // Keep the first page allocated so we can free the whole range later.
+    let _ = first_phys;
+    Ok(top)
+}
+
+/// Free a kernel stack previously allocated by `alloc_kernel_stack`.
+pub fn free_kernel_stack(top: u64) {
+    let pages = KERNEL_STACK_SIZE / PAGE_SIZE as usize;
+    let mut phys = top - PAGE_SIZE;
+    for _ in 0..pages {
+        if let Some(frame) = memory::frame::PhysFrame::from_address(phys) {
+            let _ = memory::deallocate_frame(frame);
+        }
+        phys = phys.checked_sub(PAGE_SIZE).expect("stack page alignment");
+    }
+}
+
+/// Global process table: every live user process, indexed by insertion order.
+/// PIDs are stable (never reused while the system runs) so a process's slot
+/// can be found by linear scan on `pid`.
+static PROCESS_TABLE: SpinLock<Vec<UserContext>> = SpinLock::new(Vec::new());
+
+/// PID of the currently running process, or 0 if none.
+static CURRENT_PID: AtomicU64 = AtomicU64::new(0);
+
+/// Register a process in the global table.  The process must not already be
+/// present (callers ensure uniqueness via `alloc_pid`).
+fn proc_table_insert(ctx: UserContext) {
+    PROCESS_TABLE.lock().push(ctx);
+}
+
+/// Remove a process from the global table by pid.
+fn proc_table_remove(pid: u64) {
+    PROCESS_TABLE.lock().retain(|ctx| ctx.pid != pid);
+}
+
+/// Find a process in the global table by pid.
+fn proc_table_find(pid: u64) -> Option<UserContext> {
+    PROCESS_TABLE.lock().iter().find(|ctx| ctx.pid == pid).cloned()
+}
+
+/// Update a process in the global table (state, regs, etc.).
+fn proc_table_update<F>(pid: u64, f: F) -> Result<(), ProcessError>
+where
+    F: FnOnce(&mut UserContext),
+{
+    let mut table = PROCESS_TABLE.lock();
+    table
+        .iter_mut()
+        .find(|ctx| ctx.pid == pid)
+        .ok_or(ProcessError::NotFound)
+        .map(|ctx| f(ctx))
+}
+
+/// Set the current running pid.
+fn set_current_pid(pid: u64) {
+    CURRENT_PID.store(pid, Ordering::SeqCst);
+}
+
+/// The pid of the currently running process, or 0 if none.
+fn current_pid() -> u64 {
+    CURRENT_PID.load(Ordering::SeqCst)
+}
+
+/// Choose the next `Ready` process in round-robin order after `after_pid`.
+/// Returns `None` when no other process is ready to run.
+fn pick_next(after_pid: u64) -> Option<UserContext> {
+    let table = PROCESS_TABLE.lock();
+    let len = table.len();
+    if len == 0 {
+        return None;
+    }
+    // Find the index of `after_pid` (if present) and scan forward wrapping
+    // around, looking for the first Ready process that is not after_pid.
+    let start = table.iter().position(|ctx| ctx.pid == after_pid).unwrap_or(0);
+    for offset in 1..=len {
+        let idx = (start + offset) % len;
+        let ctx = &table[idx];
+        if ctx.state == ProcessState::Ready && ctx.pid != after_pid {
+            return Some(ctx.clone());
+        }
+    }
+    None
+}
+
+/// Mark a process as Running and record it as the current CPU process.
+fn mark_running(pid: u64) -> Result<(), ProcessError> {
+    proc_table_update(pid, |ctx| {
+        ctx.state = ProcessState::Running;
+    })?;
+    set_current_pid(pid);
+    Ok(())
+}
+
+/// Mark a process as Ready (eligible to run, not currently executing).
+fn mark_ready(pid: u64) -> Result<(), ProcessError> {
+    proc_table_update(pid, |ctx| {
+        ctx.state = ProcessState::Ready;
+    })
+}
+
+/// Mark a process as Blocked (waiting on an event; not eligible to run).
+fn mark_blocked(pid: u64) -> Result<(), ProcessError> {
+    proc_table_update(pid, |ctx| {
+        ctx.state = ProcessState::Blocked;
+    })
+}
+
+/// Mark a process as Zombie (terminated, awaiting `wait4`).
+fn mark_zombie(pid: u64) -> Result<(), ProcessError> {
+    proc_table_update(pid, |ctx| {
+        ctx.state = ProcessState::Zombie;
+    })
+}
+
+/// Save the current user-mode register state from `frame` into the running
+/// process's context, then select the next Ready process and copy its saved
+/// registers into `frame`.  The `iretq` at the end of the interrupt/syscall
+/// stub then resumes the next process.
+///
+/// Returns `true` when a context switch was performed (the caller should not
+/// touch `frame` after this), `false` when there is no other process to run
+/// (the current process keeps running).
+pub fn cooperative_yield(frame: &mut InterruptFrame) -> bool {
+    let me = current_pid();
+    if me == 0 {
+        return false;
+    }
+
+    // Save the current process's user registers into its context and mark it
+    // Ready so it can be scheduled again later.
+    let my_regs = regs_from_frame(frame);
+    if let Err(_) = proc_table_update(me, |ctx| {
+        ctx.saved_regs = Some(my_regs);
+        ctx.state = ProcessState::Ready;
+    }) {
+        return false;
+    }
+
+    // Pick the next process to run.
+    let next = match pick_next(me) {
+        Some(n) => n,
+        None => {
+            // No other ready process: keep running, restore state to Running.
+            let _ = proc_table_update(me, |ctx| {
+                ctx.state = ProcessState::Running;
+                ctx.saved_regs = Some(my_regs);
+            });
+            return false;
+        }
+    };
+
+    let next_pid = next.pid;
+
+    // Mark the next process Running.
+    let _ = mark_running(next_pid);
+
+    // Restore the next process's saved registers into the frame so `iretq`
+    // resumes it.  A freshly forked child has no saved regs yet; the frame
+    // already holds its entry state (set up by `fork_child`/`enter_user_regs`).
+    if let Some(saved) = next.saved_regs {
+        frame.rip = saved.rip;
+        frame.rsp = saved.rsp;
+        frame.rax = saved.rax;
+        frame.rbx = saved.rbx;
+        frame.rcx = saved.rcx;
+        frame.rdx = saved.rdx;
+        frame.rsi = saved.rsi;
+        frame.rdi = saved.rdi;
+        frame.rbp = saved.rbp;
+        frame.r8 = saved.r8;
+        frame.r9 = saved.r9;
+        frame.r10 = saved.r10;
+        frame.r11 = saved.r11;
+        frame.r12 = saved.r12;
+        frame.r13 = saved.r13;
+        frame.r14 = saved.r14;
+        frame.r15 = saved.r15;
+        // RFLAGS/CS/SS/CPL come from the frame as set up by iretq; we keep the
+        // existing user CS/RFLAGS from the current frame to remain at CPL3.
+    }
+
+    // Switch address space, kernel stack (TSS.RSP0) and FS base before iretq.
+    paging::write_cr3(next.pml4_phys);
+    gdt::set_kernel_stack(next.kernel_stack_top);
+    super::set_fs_base(next.fs_base);
+
+    true
+}
+
+/// Suspend the currently running process and switch to the next Ready one.
+/// Called from a syscall handler when the current process voluntarily yields
+/// (e.g. `sched_yield`, blocking pipe read, ...).  Returns `true` if a switch
+/// occurred.
+pub fn sys_yield(frame: &mut InterruptFrame) -> bool {
+    cooperative_yield(frame)
+}
+
 fn proc_register(pid: u64, ppid: u64, cmdline: Vec<String>) {
     let mut procs = PROCS.lock();
     if let Some(entry) = procs.iter_mut().find(|entry| entry.pid == pid) {
@@ -509,6 +744,7 @@ pub enum FdKind {
     Char,
 }
 
+#[derive(Clone)]
 pub struct UserContext {
     /// Physical address of this process's PML4.  Loaded into CR3 whenever the
     /// process runs in ring 3; the clone shares the kernel's direct-map
@@ -524,6 +760,11 @@ pub struct UserContext {
     pub fs_base: u64,
     pub pid: u64,
     pub ppid: u64,
+    /// Lifecycle state.  Exactly one process may be `Running` at a time.
+    pub state: ProcessState,
+    /// Top of this process's private kernel stack (used as TSS.RSP0 on
+    /// user->kernel transitions).  Zero means "use the bootstrap stack".
+    pub kernel_stack_top: u64,
     /// Real/effective/saved user and group ids.  A fresh top-level program
     /// starts as root; `login` drops privileges with `setgid`/`setuid`.
     pub ruid: u32,
@@ -535,6 +776,9 @@ pub struct UserContext {
     /// Supplementary groups (without the effective gid, which is separate).
     pub groups: Vec<u32>,
     pending_wait: Option<(u64, i32)>,
+    /// Saved user-mode registers when this process is not running.  Populated
+    /// on a cooperative context switch-out and restored on switch-in.
+    pub saved_regs: Option<UserRegs>,
 }
 
 enum Pending {
@@ -601,10 +845,14 @@ pub fn run_with_env(path: &str, args: &[&str], envp: &[&str]) -> Result<i32, Pro
     argv.extend(args.iter().map(|arg| String::from(*arg)));
     let env_owned: Vec<String> = envp.iter().map(|entry| String::from(*entry)).collect();
 
-    let mut ctx = UserContext::new(alloc_pid(), 0);
+    let mut ctx = UserContext::new(alloc_pid(), 0)?;
     let (entry, stack) = ctx.load_image(path, &argv, &env_owned)?;
-    proc_register(ctx.pid, 0, argv.clone());
+    let ctx_pid = ctx.pid;
+    proc_register(ctx_pid, 0, argv.clone());
+    ctx.state = ProcessState::Running;
+    proc_table_insert(ctx.clone());
     *CURRENT.lock() = Some(ctx);
+    set_current_pid(ctx_pid);
 
     let mut suspended: Vec<Suspended> = Vec::new();
     let mut enter = Enter::Fresh(entry, stack);
@@ -663,8 +911,11 @@ pub fn run_with_env(path: &str, args: &[&str], envp: &[&str]) -> Result<i32, Pro
                     let parent_cmdline = proc_find(parent_pid)
                         .map(|info| info.cmdline)
                         .unwrap_or_default();
-                    let child = parent.fork_child(child_pages, child_pid)?;
+                    let mut child = parent.fork_child(child_pages, child_pid)?;
                     proc_register(child_pid, parent_pid, parent_cmdline);
+                    child.state = ProcessState::Running;
+                    proc_table_insert(child.clone());
+                    set_current_pid(child_pid);
                     suspended.push(Suspended {
                         ctx: parent,
                         regs: parent_regs,
@@ -679,6 +930,13 @@ pub fn run_with_env(path: &str, args: &[&str], envp: &[&str]) -> Result<i32, Pro
 
         let mut context = CURRENT.lock().take().ok_or(ProcessError::Internal)?;
         proc_remove(context.pid);
+        // Mark the finished process as Zombie so its exit status can be
+        // collected by wait4.  It stays in the process table until reaped.
+        let _ = proc_table_update(context.pid, |ctx| {
+            ctx.state = ProcessState::Zombie;
+            ctx.saved_regs = None;
+        });
+        set_current_pid(0);
         if let Some(mut parent) = suspended.pop() {
             // Child finished: free its pages, restore the parent, and let its
             // next wait4 collect the status.
@@ -689,6 +947,8 @@ pub fn run_with_env(path: &str, args: &[&str], envp: &[&str]) -> Result<i32, Pro
             let mut regs = parent.regs;
             regs.rax = parent.child_pid;
             FORK_DEPTH.fetch_sub(1, Ordering::SeqCst);
+            parent.ctx.state = ProcessState::Running;
+            set_current_pid(parent.ctx.pid);
             *CURRENT.lock() = Some(parent.ctx);
             enter = Enter::Regs(regs);
             continue;
@@ -696,6 +956,7 @@ pub fn run_with_env(path: &str, args: &[&str], envp: &[&str]) -> Result<i32, Pro
 
         context.release_all();
         super::set_fs_base(0);
+        proc_table_remove(context.pid);
         return Ok(status);
     }
 }
@@ -869,7 +1130,7 @@ fn sata_port(resolved: &str) -> Option<usize> {
 }
 
 impl UserContext {
-    fn new(pid: u64, ppid: u64) -> Self {
+    fn new(pid: u64, ppid: u64) -> Result<Self, ProcessError> {
         let mut fds: Vec<Option<usize>> = Vec::new();
         fds.push(Some(0));
         fds.push(Some(1));
@@ -878,8 +1139,11 @@ impl UserContext {
         // kernel's direct-map mappings (reachable during syscalls) while
         // the low half starts empty for the process's own pages.
         let pml4_phys = paging::clone_kernel_pml4()
-            .expect("failed to clone kernel PML4 for user process");
-        Self {
+            .map_err(|_| ProcessError::OutOfMemory)?;
+        // Allocate a private kernel stack used as TSS.RSP0 on user->kernel
+        // transitions.  A stack of 0 means "not yet allocated".
+        let kernel_stack_top = alloc_kernel_stack().unwrap_or(0);
+        Ok(Self {
             pml4_phys,
             pages: Vec::new(),
             fds,
@@ -891,6 +1155,8 @@ impl UserContext {
             fs_base: 0,
             pid,
             ppid,
+            state: ProcessState::Ready,
+            kernel_stack_top,
             ruid: 0,
             euid: 0,
             suid: 0,
@@ -899,7 +1165,8 @@ impl UserContext {
             sgid: 0,
             groups: Vec::new(),
             pending_wait: None,
-        }
+            saved_regs: None,
+        })
     }
 
     // ------------------------------------------------------------------
@@ -1429,6 +1696,10 @@ impl UserContext {
     fn release_all(&mut self) {
         self.release_pages();
         self.close_all_fds();
+        if self.kernel_stack_top != 0 {
+            free_kernel_stack(self.kernel_stack_top);
+            self.kernel_stack_top = 0;
+        }
         paging::destroy_user_pml4(self.pml4_phys);
     }
 
@@ -1442,6 +1713,7 @@ impl UserContext {
             paging::map_page_in(rec.virt, rec.phys, rec.flags, child_pml4)?;
             rec.mapped = true;
         }
+        let kernel_stack_top = alloc_kernel_stack().unwrap_or(0);
         {
             let mut tables = TABLES.lock();
             for slot in &self.fds {
@@ -1462,6 +1734,8 @@ impl UserContext {
             fs_base: self.fs_base,
             pid: child_pid,
             ppid: self.pid,
+            state: ProcessState::Ready,
+            kernel_stack_top,
             ruid: self.ruid,
             euid: self.euid,
             suid: self.suid,
@@ -1470,6 +1744,7 @@ impl UserContext {
             sgid: self.sgid,
             groups: self.groups.clone(),
             pending_wait: None,
+            saved_regs: None,
         })
     }
 
@@ -2721,6 +2996,8 @@ mod tests {
             fs_base: 0,
             pid: 1,
             ppid: 0,
+            state: ProcessState::Ready,
+            kernel_stack_top: 0,
             ruid: 0,
             euid: 0,
             suid: 0,
@@ -2729,6 +3006,7 @@ mod tests {
             sgid: 0,
             groups: Vec::new(),
             pending_wait: None,
+            saved_regs: None,
             pml4_phys: 0,
         };
         let _ = &mut context;
