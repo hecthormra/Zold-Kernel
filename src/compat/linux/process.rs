@@ -436,13 +436,22 @@ where
 }
 
 /// Set the current running pid.
-fn set_current_pid(pid: u64) {
+pub fn set_current_pid(pid: u64) {
     CURRENT_PID.store(pid, Ordering::SeqCst);
 }
 
 /// The pid of the currently running process, or 0 if none.
-fn current_pid() -> u64 {
+pub fn current_pid() -> u64 {
     CURRENT_PID.load(Ordering::SeqCst)
+}
+
+/// True when `pid` has at least one live (non-zombie) child in the process
+/// table.  Used by `wait4` to decide whether blocking makes sense.
+pub fn has_live_children(pid: u64) -> bool {
+    PROCESS_TABLE
+        .lock()
+        .iter()
+        .any(|ctx| ctx.ppid == pid && ctx.state != ProcessState::Zombie)
 }
 
 /// Choose the next `Ready` process in round-robin order after `after_pid`.

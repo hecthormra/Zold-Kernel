@@ -1005,20 +1005,34 @@ fn sys_execve(path: u64, argv: u64, envp: u64) -> Result<i64, i64> {
 }
 
 fn sys_wait4(pid: i64, status_ptr: u64, _options: u64) -> Result<i64, i64> {
-    let Some((child_pid, status)) =
-        process::with_context(|context| Ok::<_, i64>(context.take_wait()))
-            .and_then(|result| result)?
-    else {
-        return Err(ECHILD);
-    };
-    if pid != -1 && pid != child_pid as i64 {
+    let me = process::current_pid();
+    // If the current process has no live children, there is nothing to wait
+    // for: return ECHILD instead of blocking forever.
+    if !process::has_live_children(me) {
         return Err(ECHILD);
     }
-    if status_ptr != 0 {
-        let word = ((status & 0xFF) << 8) as i32;
-        uaccess::write_user(status_ptr, &word)?;
+    loop {
+        let Some((child_pid, status)) =
+            process::with_context(|context| Ok::<_, i64>(context.take_wait()))
+                .and_then(|result| result)?
+        else {
+            // No child has exited yet.  Wait for an interrupt (timer tick or
+            // signal).  If a signal arrived, return EINTR so the caller can
+            // handle it.
+            if process::wait_for_interrupt_or_signal() {
+                return Err(EINTR);
+            }
+            continue;
+        };
+        if pid != -1 && pid != child_pid as i64 {
+            return Err(ECHILD);
+        }
+        if status_ptr != 0 {
+            let word = ((status & 0xFF) << 8) as i32;
+            uaccess::write_user(status_ptr, &word)?;
+        }
+        return Ok(child_pid as i64);
     }
-    Ok(child_pid as i64)
 }
 
 fn sys_fcntl(fd: u64, command: u64, _argument: u64) -> Result<i64, i64> {
