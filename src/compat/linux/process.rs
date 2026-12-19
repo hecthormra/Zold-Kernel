@@ -745,8 +745,14 @@ pub fn sys_kill(pid: u64, sig: u64) -> Result<i64, i64> {
         })?;
         return Ok(0);
     }
+    // Deliver the signal and wake the target if it is blocked waiting on an
+    // event (pipe read, wait4, ...).  It will become Ready and the signal
+    // will be delivered on its next return to user mode.
     proc_table_update(target_pid, |ctx| {
         ctx.sig_pending |= sig_mask(sig);
+        if ctx.state == ProcessState::Blocked {
+            ctx.state = ProcessState::Ready;
+        }
     })?;
     Ok(0)
 }
