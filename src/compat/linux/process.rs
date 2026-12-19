@@ -961,6 +961,32 @@ pub fn sys_sigaltstack(ss_ptr: u64, old_ss_ptr: u64) -> Result<i64, i64> {
     Ok(0)
 }
 
+/// `rt_sigsuspend(mask, sigsetsize)`: temporarily replace the signal mask with
+/// `mask` and block until an unblocked signal is delivered.  Returns `EINTR`
+/// when a signal arrives; the signal handler runs on return to user mode
+/// (via `deliver_pending_signals` in the syscall return path), and the
+/// original mask is restored by `rt_sigreturn`.
+pub fn sys_rt_sigsuspend(user_mask_ptr: u64, _sigsetsize: u64) -> Result<i64, i64> {
+    let me = current_pid();
+    if me == 0 {
+        return Err(ESRCH);
+    }
+    // Read the new signal mask from user space.
+    let new_mask = read_u64_user(user_mask_ptr)?;
+    // SIGKILL and SIGSTOP cannot be blocked.
+    let new_mask = new_mask & !(sig_mask(SIGKILL) | sig_mask(SIGSTOP));
+    proc_table_update(me, |c| {
+        c.sig_mask = new_mask;
+    })?;
+    // Block until an unblocked signal becomes pending.  Timer ticks interrupt
+    // the hlt and we re-check pending signals each time.
+    loop {
+        if wait_for_interrupt_or_signal() {
+            return Err(EINTR);
+        }
+    }
+}
+
 /// `rt_sigreturn()`: return from a signal handler.  Restores the register
 /// state and signal mask saved on the user stack by the signal delivery path,
 /// then resumes execution where it was interrupted.  Never returns to the

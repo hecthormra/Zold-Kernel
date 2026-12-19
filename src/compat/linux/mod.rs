@@ -132,6 +132,7 @@ pub fn handle(frame: &mut InterruptFrame) {
             process::sys_rt_sigreturn(frame);
         }
         SYS_SIGALTSTACK => process::sys_sigaltstack(a2, a3),
+        SYS_RT_SIGSUSPEND => process::sys_rt_sigsuspend(a2, a3),
         SYS_EXIT_GROUP => process::sys_exit_group(a1 as i32),
         SYS_MADVISE => Ok(0),
         SYS_NANOSLEEP => sys_nanosleep(a1, a2),

@@ -86,6 +86,7 @@ pub const SYS_CLOCK_NANOSLEEP: u64 = 230;
 pub const SYS_EXIT_GROUP: u64 = 231;
 pub const SYS_CLONE: u64 = 56;
 pub const SYS_SIGALTSTACK: u64 = 131;
+pub const SYS_RT_SIGSUSPEND: u64 = 132;
 pub const SYS_KILL: u64 = 62;
 pub const SYS_RT_SIGRETURN: u64 = 300;
 pub const SYS_OPENAT: u64 = 257;
