@@ -187,7 +187,8 @@ pub fn parse_s5(fadt: &Fadt) -> Result<S5Values, S5Error> {
 
 /// Locate the RSDP, FADT and \_S5 values in one pass.
 pub fn acpi_power_off_values() -> Result<(Fadt, S5Values), S5Error> {
-    let rsdp = crate::acpi::find_rsdp().map_err(|_| S5Error::NotFound)?;
+    let rsdp = crate::acpi::find_rsdp(crate::acpi::bootloader_rsdp())
+        .map_err(|_| S5Error::NotFound)?;
     let fadt = crate::acpi::fadt::find_fadt(rsdp).map_err(|_| S5Error::NotFound)?;
     let s5 = parse_s5(&fadt)?;
     Ok((fadt, s5))

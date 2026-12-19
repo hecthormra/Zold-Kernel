@@ -300,7 +300,7 @@ pub fn reboot() -> ! {
     unsafe { disable_interrupts() };
 
     // ACPI reset register, if supported by the FADT.
-    if let Ok(rsdp) = crate::acpi::find_rsdp() {
+    if let Ok(rsdp) = crate::acpi::find_rsdp(crate::acpi::bootloader_rsdp()) {
         if let Ok(fadt) = crate::acpi::fadt::find_fadt(rsdp) {
             if fadt.reset_reg_supported && fadt.reset_reg != 0 {
                 if fadt.reset_reg_space == 0 {

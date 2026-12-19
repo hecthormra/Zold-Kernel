@@ -51,6 +51,16 @@ pub fn boot(magic: u32, info_ptr: u32) -> ! {
         println!("[boot] initramfs module: <none>");
     }
 
+    // Record the RSDP physical address from the bootloader's Multiboot2 ACPI
+    // tag (tag 14), if provided, so poweroff/reboot can use it directly
+    // instead of scanning legacy BIOS areas.
+    if let Some(rsdp) = boot_data.rsdp_phys {
+        crate::acpi::set_bootloader_rsdp(rsdp);
+        println!("[acpi] RSDP from bootloader: {:#010x}", rsdp);
+    } else {
+        println!("[acpi] no bootloader RSDP; will scan legacy BIOS areas");
+    }
+
     let mut available_bytes = 0u64;
     for region in boot_data.memory_regions() {
         if region.kind == boot::multiboot::MemoryKind::Available {

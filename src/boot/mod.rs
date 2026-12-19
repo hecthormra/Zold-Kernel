@@ -67,6 +67,10 @@ pub struct BootData {
     pub info_start: u64,
     pub info_end: u64,
     pub framebuffer: Option<FramebufferInfo>,
+    /// Physical address of the RSDP, if passed by the bootloader via the
+    /// Multiboot2 ACPI tag (tag 14).  None when the bootloader does not
+    /// provide it; the kernel then falls back to scanning legacy BIOS areas.
+    pub rsdp_phys: Option<u64>,
 }
 
 impl BootData {
@@ -83,6 +87,7 @@ impl BootData {
             info_start: 0,
             info_end: 0,
             framebuffer: None,
+            rsdp_phys: None,
         }
     }
 

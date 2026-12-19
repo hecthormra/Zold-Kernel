@@ -11,8 +11,30 @@ pub mod sdt;
 
 use crate::arch::x86_64::port;
 use crate::boot::phys_to_virt;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 const RSDP_SIGNATURE: &[u8; 8] = b"RSD PTR ";
+
+/// RSDP physical address passed by the bootloader via the Multiboot2 ACPI
+/// tag (tag 14).  Zero when not provided.  Set during kernel boot by
+/// `acpi::set_bootloader_rsdp`.
+static BOOTLOADER_RSDP: AtomicU64 = AtomicU64::new(0);
+
+/// Record the RSDP physical address from the bootloader's Multiboot2 ACPI tag.
+/// Called once during kernel boot.
+pub fn set_bootloader_rsdp(rsdp_phys: u64) {
+    BOOTLOADER_RSDP.store(rsdp_phys, Ordering::SeqCst);
+}
+
+/// Returns the bootloader-provided RSDP address, or None if not provided.
+pub(crate) fn bootloader_rsdp() -> Option<u64> {
+    let phys = BOOTLOADER_RSDP.load(Ordering::SeqCst);
+    if phys != 0 {
+        Some(phys)
+    } else {
+        None
+    }
+}
 
 /// A located and checksum-validated RSDP.
 #[derive(Clone, Copy, Debug, Default)]
@@ -143,9 +165,15 @@ fn scan_rsdp() -> Result<u64, AcpiError> {
     Err(AcpiError::NotFound)
 }
 
-/// Locate the ACPI RSDP.  Bootloader hand-off is not yet implemented, so we
-/// fall back to scanning the legacy BIOS memory areas.
-pub fn find_rsdp() -> Result<Rsdp, AcpiError> {
+/// Locate the ACPI RSDP.  If `bootloader_rsdp` is provided (from the
+/// Multiboot2 ACPI tag), use it directly; otherwise fall back to scanning
+/// the legacy BIOS memory areas.
+pub fn find_rsdp(bootloader_rsdp: Option<u64>) -> Result<Rsdp, AcpiError> {
+    if let Some(phys) = bootloader_rsdp {
+        if phys != 0 {
+            return validate_rsdp(phys);
+        }
+    }
     let phys = scan_rsdp()?;
     validate_rsdp(phys)
 }
@@ -161,8 +189,20 @@ pub fn find_rsdp() -> Result<Rsdp, AcpiError> {
 ///
 /// Returns true when the power-off sequence was initiated, false when ACPI
 /// is not available or the registers could not be programmed.
+///
+/// Attempt a software power-off through ACPI.
+///
+/// 1. Locate RSDP → FADT → \_S5 to obtain the PM1 register blocks and the
+///    SLP_TYP values.
+/// 2. If SCI_EN (bit 0 of PM1a_CNT) is clear and SMI_CMD is non-zero, write
+///    ACPI_ENABLE to SMI_CMD and poll until SCI_EN is set (with timeout).
+/// 3. Write (SLP_TYPa << 10) | SLP_EN to PM1a_CNT, and the equivalent with
+///    SLP_TYPb to PM1b_CNT if present.
+///
+/// Returns true when the power-off sequence was initiated, false when ACPI
+/// is not available or the registers could not be programmed.
 pub fn attempt_power_off() -> bool {
-    let rsdp = match find_rsdp() {
+    let rsdp = match find_rsdp(bootloader_rsdp()) {
         Ok(r) => r,
         Err(_) => return false,
     };

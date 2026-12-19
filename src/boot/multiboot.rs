@@ -18,6 +18,7 @@ pub const TAG_MODULE: u32 = 3;
 pub const TAG_BASIC_MEMINFO: u32 = 4;
 pub const TAG_MMAP: u32 = 6;
 pub const TAG_FRAMEBUFFER: u32 = 8;
+pub const TAG_ACPI: u32 = 14;
 
 pub const MEMORY_AVAILABLE: u32 = 1;
 
@@ -340,6 +341,25 @@ pub unsafe fn load(info_phys: u32) -> Result<BootData, BootError> {
         data.module_count += 1;
     }
 
+    // Multiboot2 ACPI tag (14): the bootloader may pass the RSDP physical
+    // address directly.  Version 0 => 32-bit RSDP pointer; version 1 =>
+    // 64-bit RSDP pointer.
+    for tag in info.tags().filter(|tag| tag.typ == TAG_ACPI) {
+        if tag.data.len() < 8 {
+            continue;
+        }
+        let version = read_u32(tag.data, 0);
+        let rsdp = if version == 1 && tag.data.len() >= 12 {
+            read_u64(tag.data, 4)
+        } else {
+            read_u32(tag.data, 4) as u64
+        };
+        if rsdp != 0 {
+            data.rsdp_phys = Some(rsdp);
+            break;
+        }
+    }
+
     Ok(data)
 }
 
@@ -481,5 +501,45 @@ mod tests {
         let bytes = build_info(&[(TAG_MMAP, vec![0u8; 8])]);
         let info = MultibootInfo::new(&bytes).unwrap();
         assert_eq!(info.memory_map().err(), Some(ParseError::BadMmapHeader));
+    }
+
+    fn acpi_tag_v0(rsdp: u64) -> (u32, Vec<u8>) {
+        let mut data = Vec::new();
+        data.extend_from_slice(&0u32.to_le_bytes()); // version 0: 32-bit pointer
+        data.extend_from_slice(&(rsdp as u32).to_le_bytes());
+        (TAG_ACPI, data)
+    }
+
+    fn acpi_tag_v1(rsdp: u64) -> (u32, Vec<u8>) {
+        let mut data = Vec::new();
+        data.extend_from_slice(&1u32.to_le_bytes()); // version 1: 64-bit pointer
+        data.extend_from_slice(&rsdp.to_le_bytes());
+        (TAG_ACPI, data)
+    }
+
+    #[test]
+    fn parses_acpi_tag_v0_32bit_pointer() {
+        let bytes = build_info(&[acpi_tag_v0(0x1234_5678)]);
+        let info = MultibootInfo::new(&bytes).unwrap();
+        let acpi_tags: Vec<_> = info.tags().filter(|t| t.typ == TAG_ACPI).collect();
+        assert_eq!(acpi_tags.len(), 1);
+        assert_eq!(acpi_tags[0].data.len(), 8);
+        let version = read_u32(&acpi_tags[0].data, 0);
+        assert_eq!(version, 0);
+        let ptr = read_u32(&acpi_tags[0].data, 4) as u64;
+        assert_eq!(ptr, 0x1234_5678);
+    }
+
+    #[test]
+    fn parses_acpi_tag_v1_64bit_pointer() {
+        let bytes = build_info(&[acpi_tag_v1(0xDEAD_BEEF_CAFE_BABE)]);
+        let info = MultibootInfo::new(&bytes).unwrap();
+        let acpi_tags: Vec<_> = info.tags().filter(|t| t.typ == TAG_ACPI).collect();
+        assert_eq!(acpi_tags.len(), 1);
+        assert_eq!(acpi_tags[0].data.len(), 12);
+        let version = read_u32(&acpi_tags[0].data, 0);
+        assert_eq!(version, 1);
+        let ptr = read_u64(&acpi_tags[0].data, 4);
+        assert_eq!(ptr, 0xDEAD_BEEF_CAFE_BABE);
     }
 }
