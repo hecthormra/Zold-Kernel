@@ -6,7 +6,7 @@
 use crate::acpi::sdt::{self, find_table, SdtHeader};
 use crate::acpi::Rsdp;
 
-/// The FADT fields we need for software power-off.
+/// The FADT fields we need for software power-off and reboot.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Fadt {
     /// Physical address of the PM1a control register block.
@@ -26,6 +26,14 @@ pub struct Fadt {
     pub dsdt_phys: u64,
     /// FADT revision.
     pub revision: u8,
+    /// Reset register address (low 16 bits, from X_RESET_REG).
+    pub reset_reg: u16,
+    /// Reset register address space: 0 = system I/O, 1 = system memory.
+    pub reset_reg_space: u8,
+    /// Value to write to the reset register.
+    pub reset_value: u8,
+    /// True when the reset register is supported (FLAGS bit RESET_REG_SUP).
+    pub reset_reg_supported: bool,
 }
 
 /// Error while locating or parsing the FADT.
@@ -69,6 +77,12 @@ pub fn find_fadt(rsdp: Rsdp) -> Result<Fadt, FadtError> {
         let acpi_enable = bytes[0x4C];
         let acpi_disable = bytes[0x4D];
         let dsdt = read_u64(bytes, 0x54);
+        // X_RESET_REG at 0x68 (GAS): byte 0 = address space, address at 0x71.
+        let reset_reg_space = bytes[0x68];
+        let reset_reg = read_generic_address(bytes, 0x68) as u16;
+        let flags = read_u32(bytes, 0x6C);
+        let reset_reg_supported = flags & 1 != 0;
+        let reset_value = bytes[0x74];
         Fadt {
             pm1a_cnt_blk: pm1a as u16,
             pm1b_cnt_blk: pm1b as u16,
@@ -78,6 +92,10 @@ pub fn find_fadt(rsdp: Rsdp) -> Result<Fadt, FadtError> {
             acpi_disable,
             dsdt_phys: dsdt,
             revision,
+            reset_reg,
+            reset_reg_space,
+            reset_value,
+            reset_reg_supported,
         }
     } else {
         // Revision 1: 32-bit fields.
@@ -97,6 +115,10 @@ pub fn find_fadt(rsdp: Rsdp) -> Result<Fadt, FadtError> {
             acpi_disable,
             dsdt_phys: dsdt,
             revision,
+            reset_reg: 0,
+            reset_reg_space: 0,
+            reset_value: 0,
+            reset_reg_supported: false,
         }
     };
 
@@ -161,6 +183,11 @@ mod tests {
         bytes[0x4C] = 0x01; // ACPI_ENABLE
         bytes[0x4D] = 0x02; // ACPI_DISABLE
         bytes[0x54..0x5C].copy_from_slice(&0x1234_5678u64.to_le_bytes()); // X_DSDT
+        // X_RESET_REG GAS at 0x68: address 0xCF9 at 0x71.
+        bytes[0x68] = 0; // address space: system I/O
+        bytes[0x71..0x79].copy_from_slice(&0xCF9u64.to_le_bytes());
+        bytes[0x6C..0x70].copy_from_slice(&1u32.to_le_bytes()); // FLAGS: RESET_REG_SUP
+        bytes[0x74] = 0x06; // RESET_VALUE: hard reset
         // checksum: byte 9 makes all 244 bytes sum to zero.
         let sum: u8 = bytes[..9]
             .iter()
@@ -189,6 +216,10 @@ mod tests {
         assert_eq!(bytes[0x4D], 0x02);
         let dsdt = read_u64(&bytes, 0x54);
         assert_eq!(dsdt, 0x1234_5678);
+        let reset_reg = read_generic_address(&bytes, 0x68) as u16;
+        assert_eq!(reset_reg, 0xCF9);
+        assert_eq!(read_u32(&bytes, 0x6C) & 1, 1);
+        assert_eq!(bytes[0x74], 0x06);
     }
 
     #[test]

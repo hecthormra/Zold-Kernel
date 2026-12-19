@@ -289,12 +289,39 @@ fn triple_fault() -> ! {
     halt_forever()
 }
 
-/// Reboot the machine.  Tries the 8042 keyboard controller reset, then the
+/// Reboot the machine.  Tries the ACPI FADT RESET_REG first (revision 2+
+/// with RESET_REG_SUP), then the 8042 keyboard controller reset, then the
 /// modern 0xCF9 reset register, then a triple fault as a last resort.
 pub fn reboot() -> ! {
     // SAFETY: port I/O is privileged; this runs in kernel mode.
+    unsafe { disable_interrupts() };
+
+    // ACPI reset register, if supported by the FADT.
+    if let Ok(rsdp) = crate::acpi::find_rsdp() {
+        if let Ok(fadt) = crate::acpi::fadt::find_fadt(rsdp) {
+            if fadt.reset_reg_supported && fadt.reset_reg != 0 {
+                if fadt.reset_reg_space == 0 {
+                    // System I/O space: write via port I/O.
+                    unsafe { port::outb(fadt.reset_reg, fadt.reset_value) };
+                } else {
+                    // System memory space: write via the direct map.
+                    unsafe {
+                        core::ptr::write_volatile(
+                            crate::boot::phys_to_virt(fadt.reset_reg as u64) as *mut u8,
+                            fadt.reset_value,
+                        );
+                    }
+                }
+                // Give the chipset a moment to reset.
+                for _ in 0..1_000_000 {
+                    core::hint::spin_loop();
+                }
+            }
+        }
+    }
+
+    // SAFETY: port I/O is privileged; this runs in kernel mode.
     unsafe {
-        disable_interrupts();
         // 8042: wait for the input buffer to clear, then pulse reset.
         let mut ready = false;
         for _ in 0..100_000 {
