@@ -124,6 +124,12 @@ pub fn handle(frame: &mut InterruptFrame) {
             }
             Ok(0)
         }
+        SYS_KILL => process::sys_kill(a1, a2),
+        SYS_RT_SIGACTION => process::sys_rt_sigaction(a1, a2, a3, a4),
+        SYS_RT_SIGPROCMASK => process::sys_rt_sigprocmask(a1, a2, a3, a4),
+        SYS_RT_SIGRETURN => {
+            process::sys_rt_sigreturn(frame);
+        }
         SYS_MADVISE => Ok(0),
         SYS_NANOSLEEP => sys_nanosleep(a1, a2),
         SYS_GETPID | SYS_GETTID => sys_getpid(),
@@ -187,6 +193,11 @@ pub fn handle(frame: &mut InterruptFrame) {
         SYS_REBOOT => sys_reboot(a1, a2, a3),
         _ => Err(ENOSYS),
     };
+
+    // Deliver any pending, unblocked signal before returning to user mode.
+    // If a signal handler is invoked, `frame` is rewritten and the result
+    // below is discarded (the handler runs instead).
+    let _delivered = process::deliver_pending_signals(frame);
 
     frame.rax = match result {
         Ok(value) => value as u64,

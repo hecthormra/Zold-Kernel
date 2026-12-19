@@ -84,6 +84,8 @@ pub const SYS_SET_TID_ADDRESS: u64 = 218;
 pub const SYS_CLOCK_GETTIME: u64 = 228;
 pub const SYS_CLOCK_NANOSLEEP: u64 = 230;
 pub const SYS_EXIT_GROUP: u64 = 231;
+pub const SYS_KILL: u64 = 62;
+pub const SYS_RT_SIGRETURN: u64 = 300;
 pub const SYS_OPENAT: u64 = 257;
 pub const SYS_MKDIRAT: u64 = 258;
 pub const SYS_NEWFSTATAT: u64 = 262;
@@ -137,6 +139,7 @@ pub const EFBIG: i64 = -27;
 pub const EROFS: i64 = -30;
 pub const ENAMETOOLONG: i64 = -36;
 pub const ENOSYS: i64 = -38;
+pub const ESRCH: i64 = -3;
 pub const ENOTEMPTY: i64 = -39;
 pub const ELOOP: i64 = -40;
 pub const ERANGE: i64 = -34;
@@ -145,6 +148,65 @@ pub const EOPNOTSUPP: i64 = -95;
 pub const ENOTSUP: i64 = -95;
 pub const ESPIPE: i64 = -29;
 pub const EPIPE: i64 = -32;
+
+// ---------------------------------------------------------------------------
+// Signal numbers (Linux x86_64)
+// ---------------------------------------------------------------------------
+
+pub const SIGHUP: u64 = 1;
+pub const SIGINT: u64 = 2;
+pub const SIGQUIT: u64 = 3;
+pub const SIGILL: u64 = 4;
+pub const SIGTRAP: u64 = 5;
+pub const SIGABRT: u64 = 6;
+pub const SIGBUS: u64 = 7;
+pub const SIGFPE: u64 = 8;
+pub const SIGKILL: u64 = 9;
+pub const SIGUSR1: u64 = 10;
+pub const SIGSEGV: u64 = 11;
+pub const SIGUSR2: u64 = 12;
+pub const SIGPIPE: u64 = 13;
+pub const SIGALRM: u64 = 14;
+pub const SIGTERM: u64 = 15;
+pub const SIGSTKFLT: u64 = 16;
+pub const SIGCHLD: u64 = 17;
+pub const SIGCONT: u64 = 18;
+pub const SIGSTOP: u64 = 19;
+pub const SIGTSTP: u64 = 20;
+pub const SIGTTIN: u64 = 21;
+pub const SIGTTOU: u64 = 22;
+pub const SIGURG: u64 = 23;
+pub const SIGXCPU: u64 = 24;
+pub const SIGXFSZ: u64 = 25;
+pub const SIGVTALRM: u64 = 26;
+pub const SIGPROF: u64 = 27;
+pub const SIGWINCH: u64 = 28;
+pub const SIGIO: u64 = 29;
+pub const SIGPWR: u64 = 30;
+pub const SIGSYS: u64 = 31;
+
+/// Signal handler special values (as pointer-sized integers).
+pub const SIG_DFL: u64 = 0; // default action
+pub const SIG_IGN: u64 = 1; // ignore signal
+
+/// Highest signal number supported by the kernel's u64 signal sets.
+pub const SIG_MAX: u64 = 64;
+
+/// Signal mask bit for a signal number.
+#[inline]
+pub const fn sig_mask(sig: u64) -> u64 {
+    1u64 << (sig - 1)
+}
+
+/// `struct sigaction` (x86_64 layout, 32 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SigAction {
+    pub handler: u64, // 0=SIG_DFL, 1=SIG_IGN, else handler address
+    pub flags: u64,
+    pub restorer: u64,
+    pub mask: u64, // signal mask applied while running the handler
+}
 
 // ---------------------------------------------------------------------------
 // open / mmap / arch_prctl / clock flags

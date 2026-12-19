@@ -13,6 +13,7 @@
 //! the same offsets, as POSIX requires.
 
 use super::abi::*;
+use super::abi::{sig_mask, SigAction};
 use super::elf::{self, ElfError, ElfImage};
 use crate::arch::x86_64::paging::{
     self, PageTableError, PTE_NO_EXECUTE, PTE_PRESENT, PTE_USER, PTE_WRITABLE,
@@ -93,6 +94,20 @@ impl From<ElfError> for ProcessError {
 impl From<PageTableError> for ProcessError {
     fn from(value: PageTableError) -> Self {
         Self::Map(value)
+    }
+}
+
+impl From<ProcessError> for i64 {
+    fn from(value: ProcessError) -> Self {
+        match value {
+            ProcessError::NotFound => ESRCH,
+            ProcessError::Elf(_) => ENOEXEC,
+            ProcessError::OutOfMemory => ENOMEM,
+            ProcessError::Map(_) => EFAULT,
+            ProcessError::StackOverflow => ENOMEM,
+            ProcessError::InvalidExecutable => ENOEXEC,
+            ProcessError::Internal => EFAULT,
+        }
     }
 }
 
@@ -564,6 +579,314 @@ pub fn sys_yield(frame: &mut InterruptFrame) -> bool {
     cooperative_yield(frame)
 }
 
+// ---------------------------------------------------------------------------
+// Signals
+// ---------------------------------------------------------------------------
+
+/// Send signal `sig` to process `pid`.  Returns `Ok(())` when the target
+/// exists, `Err(ESRCH)` otherwise.  `sig == 0` only checks existence.
+pub fn sys_kill(pid: u64, sig: u64) -> Result<i64, i64> {
+    if sig > SIG_MAX {
+        return Err(EINVAL);
+    }
+    let target = {
+        let table = PROCESS_TABLE.lock();
+        table.iter().find(|ctx| ctx.pid == pid).map(|ctx| ctx.pid)
+    };
+    let Some(target_pid) = target else {
+        return Err(ESRCH);
+    };
+    if sig == 0 {
+        // Existence check only.
+        return Ok(0);
+    }
+    // SIGKILL and SIGSTOP cannot be blocked or ignored; handle immediately.
+    if sig == SIGKILL {
+        proc_table_update(target_pid, |ctx| {
+            ctx.state = ProcessState::Zombie;
+            ctx.sig_pending |= sig_mask(sig);
+            ctx.saved_regs = None;
+        })?;
+        return Ok(0);
+    }
+    if sig == SIGSTOP {
+        proc_table_update(target_pid, |ctx| {
+            ctx.state = ProcessState::Blocked;
+            ctx.sig_pending |= sig_mask(sig);
+        })?;
+        return Ok(0);
+    }
+    proc_table_update(target_pid, |ctx| {
+        ctx.sig_pending |= sig_mask(sig);
+    })?;
+    Ok(0)
+}
+
+/// `rt_sigaction(sig, act, oldact, sigsetsize)`: examine and change a signal
+/// action.  `sigsetsize` must equal `core::mem::size_of::<u64>()` (8).
+pub fn sys_rt_sigaction(
+    sig: u64,
+    act_ptr: u64,
+    oldact_ptr: u64,
+    sigsetsize: u64,
+) -> Result<i64, i64> {
+    if sig == 0 || sig > SIG_MAX {
+        return Err(EINVAL);
+    }
+    if sig == SIGKILL || sig == SIGSTOP {
+        return Err(EINVAL);
+    }
+    if sigsetsize != 8 {
+        return Err(EINVAL);
+    }
+
+    let me = current_pid();
+    let ctx = match proc_table_find(me) {
+        Some(c) => c,
+        None => return Err(ESRCH),
+    };
+
+    // Read old action if requested.
+    if oldact_ptr != 0 {
+        let old = ctx.sig_actions[sig as usize];
+        // SAFETY: oldact_ptr is a user address supplied by the caller.
+        write_u64_user(oldact_ptr, old.handler)?;
+        write_u64_user(oldact_ptr + 8, old.flags)?;
+        write_u64_user(oldact_ptr + 16, old.restorer)?;
+        write_u64_user(oldact_ptr + 24, old.mask)?;
+    }
+
+    // Install new action if requested.
+    if act_ptr != 0 {
+        let new = SigAction {
+            handler: read_u64_user(act_ptr)?,
+            flags: read_u64_user(act_ptr + 8)?,
+            restorer: read_u64_user(act_ptr + 16)?,
+            mask: read_u64_user(act_ptr + 24)?,
+        };
+        proc_table_update(me, |c| {
+            c.sig_actions[sig as usize] = new;
+        })?;
+    }
+    Ok(0)
+}
+
+/// `rt_sigprocmask(how, set, oldset, sigsetsize)`: examine and change the
+/// signal mask.  `how`: SIG_BLOCK=0, SIG_UNBLOCK=1, SIG_SETMASK=2.
+pub fn sys_rt_sigprocmask(
+    how: u64,
+    set_ptr: u64,
+    oldset_ptr: u64,
+    sigsetsize: u64,
+) -> Result<i64, i64> {
+    if sigsetsize != 8 {
+        return Err(EINVAL);
+    }
+    let me = current_pid();
+    let ctx = match proc_table_find(me) {
+        Some(c) => c,
+        None => return Err(ESRCH),
+    };
+
+    if oldset_ptr != 0 {
+        // SAFETY: oldset_ptr is a user address.
+        write_u64_user(oldset_ptr, ctx.sig_mask)?;
+    }
+
+    if set_ptr != 0 {
+        let new_set = read_u64_user(set_ptr)?;
+        let mask = match how {
+            0 => ctx.sig_mask | new_set,       // SIG_BLOCK
+            1 => ctx.sig_mask & !new_set,      // SIG_UNBLOCK
+            2 => new_set,                       // SIG_SETMASK
+            _ => return Err(EINVAL),
+        };
+        // SIGKILL and SIGSTOP cannot be blocked.
+        let mask = mask & !(sig_mask(SIGKILL) | sig_mask(SIGSTOP));
+        proc_table_update(me, |c| {
+            c.sig_mask = mask;
+        })?;
+    }
+    Ok(0)
+}
+
+/// `rt_sigreturn()`: return from a signal handler.  Restores the register
+/// state and signal mask saved on the user stack by the signal delivery path,
+/// then resumes execution where it was interrupted.  Never returns to the
+/// caller directly: execution continues via `iretq` with the restored frame.
+pub fn sys_rt_sigreturn(frame: &mut InterruptFrame) -> ! {
+    let me = current_pid();
+    let _ = match proc_table_find(me) {
+        Some(_) => {}
+        None => unsafe { crate::arch::x86_64::exit_user_mode(1) },
+    };
+    let rsp = frame.rsp;
+    // The signal context lives at the current user RSP.  Read it back.
+    let saved_rip = read_u64_user(rsp).unwrap_or(0);
+    let saved_rsp = read_u64_user(rsp + 8).unwrap_or(rsp);
+    let _saved_rflags = read_u64_user(rsp + 16).unwrap_or(0);
+    let saved_mask = read_u64_user(rsp + 24).unwrap_or(0);
+    // Remaining callee-saved registers follow.
+    let saved_regs = UserRegs {
+        rip: saved_rip,
+        rsp: saved_rsp,
+        rax: read_u64_user(rsp + 32).unwrap_or(0),
+        rbx: read_u64_user(rsp + 40).unwrap_or(0),
+        rcx: read_u64_user(rsp + 48).unwrap_or(0),
+        rdx: read_u64_user(rsp + 56).unwrap_or(0),
+        rsi: read_u64_user(rsp + 64).unwrap_or(0),
+        rdi: read_u64_user(rsp + 72).unwrap_or(0),
+        rbp: read_u64_user(rsp + 80).unwrap_or(0),
+        r8: read_u64_user(rsp + 88).unwrap_or(0),
+        r9: read_u64_user(rsp + 96).unwrap_or(0),
+        r10: read_u64_user(rsp + 104).unwrap_or(0),
+        r11: read_u64_user(rsp + 112).unwrap_or(0),
+        r12: read_u64_user(rsp + 120).unwrap_or(0),
+        r13: read_u64_user(rsp + 128).unwrap_or(0),
+        r14: read_u64_user(rsp + 136).unwrap_or(0),
+        r15: read_u64_user(rsp + 144).unwrap_or(0),
+    };
+    // Restore signal mask.
+    let _ = proc_table_update(me, |c| {
+        c.sig_mask = saved_mask & !(sig_mask(SIGKILL) | sig_mask(SIGSTOP));
+        c.saved_regs = Some(saved_regs);
+    });
+
+    // Restore registers into the frame and drop below the signal context on
+    // the user stack, then `iretq` resumes the interrupted context.
+    frame.rip = saved_regs.rip;
+    frame.rsp = saved_regs.rsp;
+    frame.rax = saved_regs.rax;
+    frame.rbx = saved_regs.rbx;
+    frame.rcx = saved_regs.rcx;
+    frame.rdx = saved_regs.rdx;
+    frame.rsi = saved_regs.rsi;
+    frame.rdi = saved_regs.rdi;
+    frame.rbp = saved_regs.rbp;
+    frame.r8 = saved_regs.r8;
+    frame.r9 = saved_regs.r9;
+    frame.r10 = saved_regs.r10;
+    frame.r11 = saved_regs.r11;
+    frame.r12 = saved_regs.r12;
+    frame.r13 = saved_regs.r13;
+    frame.r14 = saved_regs.r14;
+    frame.r15 = saved_regs.r15;
+    // RFLAGS/CS/SS/CPL are restored from the frame itself by iretq.
+    unsafe { crate::arch::x86_64::exit_user_mode(0) };
+}
+
+/// Read a u64 from user virtual address `virt` in the current process's
+/// address space.
+fn read_u64_user(virt: u64) -> Result<u64, i64> {
+    let me = current_pid();
+    let ctx = match proc_table_find(me) {
+        Some(c) => c,
+        None => return Err(ESRCH),
+    };
+    let phys = paging::translate_user_in(virt, ctx.pml4_phys).ok_or(EFAULT)?;
+    // SAFETY: `phys` is a valid user frame, direct-mapped.
+    let val = unsafe { core::ptr::read_volatile(phys_to_virt(phys) as *const u64) };
+    Ok(val)
+}
+
+/// Write a u64 to user virtual address `virt` in the current process's
+/// address space.
+fn write_u64_user(virt: u64, val: u64) -> Result<(), i64> {
+    let me = current_pid();
+    let ctx = match proc_table_find(me) {
+        Some(c) => c,
+        None => return Err(ESRCH),
+    };
+    let phys = paging::translate_user_in(virt, ctx.pml4_phys).ok_or(EFAULT)?;
+    // SAFETY: `phys` is a valid user frame, direct-mapped.
+    unsafe { core::ptr::write_volatile(phys_to_virt(phys) as *mut u64, val) };
+    Ok(())
+}
+
+/// Deliver one pending, unblocked signal to the current process by rewriting
+/// `frame` to invoke its signal handler.  Returns `true` when a signal was
+/// delivered (the caller should not modify `frame` further), `false` when no
+/// signal is pending/deliverable.
+pub fn deliver_pending_signals(frame: &mut InterruptFrame) -> bool {
+    let me = current_pid();
+    if me == 0 {
+        return false;
+    }
+    let ctx = match proc_table_find(me) {
+        Some(c) => c,
+        None => return false,
+    };
+    let pending = ctx.sig_pending & !ctx.sig_mask;
+    if pending == 0 {
+        return false;
+    }
+    // Pick the lowest-numbered pending signal.
+    let sig = (1..=SIG_MAX)
+        .find(|&s| pending & sig_mask(s) != 0)
+        .unwrap();
+    let action = ctx.sig_actions[sig as usize];
+
+    // SIGKILL/SIGSTOP with default action are handled elsewhere (sys_kill).
+    // If the handler is SIG_IGN, drop the pending signal.
+    if action.handler == SIG_IGN {
+        let _ = proc_table_update(me, |c| {
+            c.sig_pending &= !sig_mask(sig);
+        });
+        return false;
+    }
+
+    // Build a signal context on the user stack: 160 bytes below RSP.
+    let mut rsp = frame.rsp;
+    rsp = rsp.checked_sub(160).expect("signal stack overflow");
+    rsp &= !0xF;
+
+    // Write the signal context:
+    //   [0]   saved rip
+    //   [8]   saved rsp (after the signal context, i.e. original frame rsp)
+    //   [16]  saved rflags
+    //   [24]  saved sig_mask
+    //   [32..] saved rax..r15
+    let cursor = rsp;
+    write_u64_user(cursor, frame.rip).ok();
+    write_u64_user(cursor + 8, frame.rsp).ok(); // stack after signal context
+    write_u64_user(cursor + 16, frame.rflags).ok();
+    write_u64_user(cursor + 24, ctx.sig_mask).ok();
+    write_u64_user(cursor + 32, frame.rax).ok();
+    write_u64_user(cursor + 40, frame.rbx).ok();
+    write_u64_user(cursor + 48, frame.rcx).ok();
+    write_u64_user(cursor + 56, frame.rdx).ok();
+    write_u64_user(cursor + 64, frame.rsi).ok();
+    write_u64_user(cursor + 72, frame.rdi).ok();
+    write_u64_user(cursor + 80, frame.rbp).ok();
+    write_u64_user(cursor + 88, frame.r8).ok();
+    write_u64_user(cursor + 96, frame.r9).ok();
+    write_u64_user(cursor + 104, frame.r10).ok();
+    write_u64_user(cursor + 112, frame.r11).ok();
+    write_u64_user(cursor + 120, frame.r12).ok();
+    write_u64_user(cursor + 128, frame.r13).ok();
+    write_u64_user(cursor + 136, frame.r14).ok();
+    write_u64_user(cursor + 144, frame.r15).ok();
+
+    // Apply the handler's signal mask.
+    let new_mask = ctx.sig_mask | action.mask | sig_mask(sig);
+    let _ = proc_table_update(me, |c| {
+        c.sig_pending &= !sig_mask(sig); // clear delivered signal
+        c.sig_mask = new_mask & !(sig_mask(SIGKILL) | sig_mask(SIGSTOP));
+    });
+
+    // Rewrite the frame to invoke the handler.
+    frame.rsp = rsp;
+    frame.rip = action.handler;
+    frame.rdi = sig; // first argument: signal number
+    frame.rsi = rsp; // second argument: pointer to signal context (optional)
+    frame.rdx = 0;
+    frame.rcx = 0;
+    frame.r8 = 0;
+    frame.r9 = 0;
+
+    true
+}
+
 fn proc_register(pid: u64, ppid: u64, cmdline: Vec<String>) {
     let mut procs = PROCS.lock();
     if let Some(entry) = procs.iter_mut().find(|entry| entry.pid == pid) {
@@ -779,6 +1102,16 @@ pub struct UserContext {
     /// Saved user-mode registers when this process is not running.  Populated
     /// on a cooperative context switch-out and restored on switch-in.
     pub saved_regs: Option<UserRegs>,
+    /// Signals blocked from delivery (bit `sig` set means signal `sig` is
+    /// masked).  SIGKILL and SIGSTOP cannot be blocked.
+    pub sig_mask: u64,
+    /// Signals pending delivery (bit `sig` set means signal `sig` is
+    /// pending).
+    pub sig_pending: u64,
+    /// Signal disposition for each signal number (index `sig`).  `handler ==
+    /// SIG_DFL` means default action, `SIG_IGN` means ignore, otherwise the
+    /// handler address.
+    pub sig_actions: [SigAction; 65],
 }
 
 enum Pending {
@@ -1166,6 +1499,9 @@ impl UserContext {
             groups: Vec::new(),
             pending_wait: None,
             saved_regs: None,
+            sig_mask: 0,
+            sig_pending: 0,
+            sig_actions: [SigAction::default(); 65],
         })
     }
 
@@ -1745,6 +2081,9 @@ impl UserContext {
             groups: self.groups.clone(),
             pending_wait: None,
             saved_regs: None,
+            sig_mask: self.sig_mask,
+            sig_pending: 0,
+            sig_actions: self.sig_actions,
         })
     }
 
@@ -3007,6 +3346,9 @@ mod tests {
             groups: Vec::new(),
             pending_wait: None,
             saved_regs: None,
+            sig_mask: 0,
+            sig_pending: 0,
+            sig_actions: [SigAction::default(); 65],
             pml4_phys: 0,
         };
         let _ = &mut context;
