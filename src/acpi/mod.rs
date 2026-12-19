@@ -5,6 +5,9 @@
 //! the legacy BIOS memory areas (EBDA and 0xE0000..0xFFFFF).  Checksums are
 //! validated and the revision 1 vs revision 2+ distinction is handled.
 
+pub mod fadt;
+pub mod sdt;
+
 use crate::boot::phys_to_virt;
 
 const RSDP_SIGNATURE: &[u8; 8] = b"RSD PTR ";
