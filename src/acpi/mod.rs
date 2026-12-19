@@ -9,6 +9,7 @@ pub mod dsdt;
 pub mod fadt;
 pub mod sdt;
 
+use crate::arch::x86_64::port;
 use crate::boot::phys_to_virt;
 
 const RSDP_SIGNATURE: &[u8; 8] = b"RSD PTR ";
@@ -147,6 +148,71 @@ fn scan_rsdp() -> Result<u64, AcpiError> {
 pub fn find_rsdp() -> Result<Rsdp, AcpiError> {
     let phys = scan_rsdp()?;
     validate_rsdp(phys)
+}
+
+/// Attempt a software power-off through ACPI.
+///
+/// 1. Locate RSDP → FADT → \_S5 to obtain the PM1 register blocks and the
+///    SLP_TYP values.
+/// 2. If SCI_EN (bit 0 of PM1a_CNT) is clear and SMI_CMD is non-zero, write
+///    ACPI_ENABLE to SMI_CMD and poll until SCI_EN is set (with timeout).
+/// 3. Write (SLP_TYPa << 10) | SLP_EN to PM1a_CNT, and the equivalent with
+///    SLP_TYPb to PM1b_CNT if present.
+///
+/// Returns true when the power-off sequence was initiated, false when ACPI
+/// is not available or the registers could not be programmed.
+pub fn attempt_power_off() -> bool {
+    let rsdp = match find_rsdp() {
+        Ok(r) => r,
+        Err(_) => return false,
+    };
+    let fadt = match crate::acpi::fadt::find_fadt(rsdp) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    let s5 = match crate::acpi::dsdt::parse_s5(&fadt) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+
+    let pm1a = fadt.pm1a_cnt_blk;
+    let pm1b = fadt.pm1b_cnt_blk;
+    let smi = fadt.smi_cmd;
+    let acpi_enable = fadt.acpi_enable;
+
+    // Enable SCI if it is not already enabled.
+    if smi != 0 && acpi_enable != 0 {
+        let mut sci = unsafe { port::inw(pm1a) };
+        if sci & 1 == 0 {
+            // SAFETY: SMI_CMD comes from a validated FADT.
+            unsafe { port::outb(smi, acpi_enable) };
+            // Poll for SCI_EN with a short timeout.
+            for _ in 0..10_000 {
+                sci = unsafe { port::inw(pm1a) };
+                if sci & 1 != 0 {
+                    break;
+                }
+                // Small delay.
+                for _ in 0..100 {
+                    core::hint::spin_loop();
+                }
+            }
+        }
+    }
+
+    // SLP_TYP << 10 | SLP_EN (bit 13).
+    let slp_en = 1u16 << 13;
+    let val_a = ((s5.slp_typa as u16) << 10) | slp_en;
+    // SAFETY: PM1a_CNT_BLK comes from a validated FADT.
+    unsafe { port::outw(pm1a, val_a) };
+
+    if pm1b != 0 {
+        let val_b = ((s5.slp_typb as u16) << 10) | slp_en;
+        // SAFETY: PM1b_CNT_BLK comes from a validated FADT.
+        unsafe { port::outw(pm1b, val_b) };
+    }
+
+    true
 }
 
 #[cfg(test)]

@@ -245,14 +245,27 @@ pub fn halt_forever() -> ! {
 /// enabled with `-device isa-debug-exit` and makes QEMU terminate the VM.
 pub fn poweroff() -> ! {
     // SAFETY: port I/O is privileged; this runs in kernel mode.
-    unsafe {
-        disable_interrupts();
+    unsafe { disable_interrupts() };
+
+    // Try the real-hardware ACPI path first: RSDP → FADT → \_S5 gives us the
+    // PM1 control registers and SLP_TYP values.  Falls through to the QEMU
+    // path on systems without usable ACPI tables.
+    let acpi_worked = crate::acpi::attempt_power_off();
+
+    if !acpi_worked {
         // QEMU: PM1a_CNT S5 (SLP_TYPa=5, SLP_EN=1).
-        asm!("out dx, ax", in("dx") 0x604u16, in("ax") 0x3400u16,
-             options(nomem, nostack, preserves_flags));
-        // QEMU with -device isa-debug-exit,iobase=0xf4,iosize=0x04.
-        asm!("out dx, ax", in("dx") 0xF4u16, in("ax") 0x10u16,
-             options(nomem, nostack, preserves_flags));
+        unsafe {
+            asm!("out dx, ax", in("dx") 0x604u16, in("ax") 0x3400u16,
+                 options(nomem, nostack, preserves_flags));
+            // QEMU with -device isa-debug-exit,iobase=0xf4,iosize=0x04.
+            asm!("out dx, ax", in("dx") 0xF4u16, in("ax") 0x10u16,
+                 options(nomem, nostack, preserves_flags));
+        }
+    }
+
+    // Give the chipset a moment, then stop.
+    for _ in 0..1_000_000 {
+        core::hint::spin_loop();
     }
     halt_forever()
 }
