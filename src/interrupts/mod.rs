@@ -4,6 +4,7 @@
 //! dispatches CPU exceptions, hardware IRQs and the reserved syscall gate.
 
 use crate::arch::x86_64::{disable_interrupts, enable_interrupts, gdt, idt, paging};
+use crate::compat::linux::process;
 use crate::console;
 use crate::drivers::{keyboard, lapic, pit};
 use core::arch::{asm, global_asm};
@@ -95,6 +96,9 @@ pub extern "C" fn interrupt_dispatch(frame: *mut InterruptFrame) {
         vector if vector == idt::VECTOR_LAPIC_TIMER as u64 => {
             pit::on_tick();
             lapic::eoi();
+            // Preemptive context switch on timer tick: if another Ready
+            // process exists, switch away from the current one.
+            let _ = process::timer_tick(frame);
         }
         vector if vector == idt::VECTOR_SPURIOUS as u64 => {
             // Spurious LAPIC interrupt: no EOI.

@@ -579,6 +579,12 @@ pub fn sys_yield(frame: &mut InterruptFrame) -> bool {
     cooperative_yield(frame)
 }
 
+/// Timer tick handler: preemptively switch away from the current process if
+/// another Ready process exists.  Called from the LAPIC timer interrupt.
+pub fn timer_tick(frame: &mut InterruptFrame) -> bool {
+    cooperative_yield(frame)
+}
+
 // ---------------------------------------------------------------------------
 // Signals
 // ---------------------------------------------------------------------------
