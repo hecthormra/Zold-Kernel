@@ -1,0 +1,211 @@
+//! ACPI: locate and validate the RSDP (Root System Description Pointer).
+//!
+//! Stage 1 of hardware power-off support.  The RSDP is found either from a
+//! bootloader hand-off (not yet provided by our bootloaders) or by scanning
+//! the legacy BIOS memory areas (EBDA and 0xE0000..0xFFFFF).  Checksums are
+//! validated and the revision 1 vs revision 2+ distinction is handled.
+
+use crate::boot::phys_to_virt;
+
+const RSDP_SIGNATURE: &[u8; 8] = b"RSD PTR ";
+
+/// A located and checksum-validated RSDP.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Rsdp {
+    /// Physical address of the RSDP structure.
+    pub phys: u64,
+    /// ACPI revision (0/1 for RSDT-only, 2+ for XSDT).
+    pub revision: u8,
+    /// RSDT physical address (v1); zero for v2+.
+    pub rsdt_phys: u64,
+    /// XSDT physical address (v2+); zero for v1.
+    pub xsdt_phys: u64,
+    /// Total length of the XSDT (v2+).
+    pub length: u32,
+}
+
+impl Rsdp {
+    /// True when this is a revision 2+ RSDP carrying a 64-bit XSDT pointer.
+    pub fn is_v2(self) -> bool {
+        self.revision >= 2
+    }
+}
+
+/// Error while locating or validating the RSDP.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AcpiError {
+    NotFound,
+    BadSignature,
+    BadChecksum,
+    UnsupportedRevision,
+}
+
+/// Sum the bytes of `slice`; ACPI checksums are valid when the total is 0.
+fn checksum_ok(bytes: &[u8]) -> bool {
+    let mut sum: u8 = 0;
+    for &b in bytes {
+        sum = sum.wrapping_add(b);
+    }
+    sum == 0
+}
+
+/// Validate an RSDP structure sitting at physical address `phys`.
+///
+/// Reads 36 bytes (enough for both v1 and v2) through the direct map.  The
+/// v1 checksum covers the first 20 bytes; v2 also requires all 36 bytes to
+/// sum to zero.
+fn validate_rsdp(phys: u64) -> Result<Rsdp, AcpiError> {
+    let virt = phys_to_virt(phys) as *const u8;
+    // SAFETY: the scanned regions are below 4 GiB and direct-mapped.
+    let bytes = unsafe { core::slice::from_raw_parts(virt, 36) };
+
+    if bytes[..8] != *RSDP_SIGNATURE {
+        return Err(AcpiError::BadSignature);
+    }
+
+    // v1 checksum: the first 20 bytes must sum to zero.
+    if !checksum_ok(&bytes[..20]) {
+        return Err(AcpiError::BadChecksum);
+    }
+
+    let revision = bytes[15];
+    let rsdt = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as u64;
+
+    if revision == 0 || revision == 1 {
+        return Ok(Rsdp {
+            phys,
+            revision,
+            rsdt_phys: rsdt,
+            xsdt_phys: 0,
+            length: 0,
+        });
+    }
+
+    if revision >= 2 {
+        // v2 checksum: all 36 bytes must sum to zero.
+        if !checksum_ok(bytes) {
+            return Err(AcpiError::BadChecksum);
+        }
+        let length = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        let xsdt = u64::from_le_bytes([
+            bytes[24], bytes[25], bytes[26], bytes[27],
+            bytes[28], bytes[29], bytes[30], bytes[31],
+        ]);
+        return Ok(Rsdp {
+            phys,
+            revision,
+            rsdt_phys: rsdt,
+            xsdt_phys: xsdt,
+            length,
+        });
+    }
+
+    Err(AcpiError::UnsupportedRevision)
+}
+
+/// Scan the legacy BIOS memory areas for an RSDP signature.
+///
+/// The EBDA segment pointer lives at physical 0x40E:0x40F; its value << 4 is
+/// the EBDA physical base.  We scan the first KiB of that segment and the
+/// 0xE0000..0xFFFFF BIOS area, both 16-byte aligned.
+fn scan_rsdp() -> Result<u64, AcpiError> {
+    let ebda_seg_virt = phys_to_virt(0x40E) as *const u16;
+    // SAFETY: 0x40E is in the BIOS data area, direct-mapped below 1 MiB.
+    let ebda_seg = unsafe { core::ptr::read_volatile(ebda_seg_virt) };
+    let ebda_base = if ebda_seg != 0 {
+        (ebda_seg as u64) << 4
+    } else {
+        0
+    };
+
+    let scan_ranges: &[(u64, u64)] = if ebda_base != 0 {
+        &[(ebda_base, ebda_base + 1024), (0xE0000, 0x100000)]
+    } else {
+        &[(0xE0000, 0x100000)]
+    };
+
+    for &(start, end) in scan_ranges {
+        let mut addr = start;
+        while addr.checked_add(36).unwrap_or(end) <= end {
+            if let Ok(rsdp) = validate_rsdp(addr) {
+                let _ = rsdp;
+                return Ok(addr);
+            }
+            addr = addr.checked_add(16).unwrap_or(end);
+        }
+    }
+
+    Err(AcpiError::NotFound)
+}
+
+/// Locate the ACPI RSDP.  Bootloader hand-off is not yet implemented, so we
+/// fall back to scanning the legacy BIOS memory areas.
+pub fn find_rsdp() -> Result<Rsdp, AcpiError> {
+    let phys = scan_rsdp()?;
+    validate_rsdp(phys)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a 20-byte revision-1 RSDP with a valid checksum.
+    ///
+    /// The checksum byte (index 8) is chosen so that the sum of all 20 bytes
+    /// is zero, excluding itself from the sum.
+    fn build_rsdp_v1() -> [u8; 20] {
+        let mut bytes = [0u8; 20];
+        bytes[..8].copy_from_slice(RSDP_SIGNATURE);
+        bytes[15] = 1;
+        bytes[16..20].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        let sum: u8 = bytes[..8]
+            .iter()
+            .chain(bytes[9..20].iter())
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        bytes[8] = (!sum).wrapping_add(1);
+        bytes
+    }
+
+    /// Build a 36-byte revision-2 RSDP with valid checksums.
+    fn build_rsdp_v2() -> [u8; 36] {
+        let mut bytes = [0u8; 36];
+        bytes[..8].copy_from_slice(RSDP_SIGNATURE);
+        bytes[15] = 2;
+        bytes[16..20].copy_from_slice(&0x8765_4321u32.to_le_bytes());
+        let sum20: u8 = bytes[..8]
+            .iter()
+            .chain(bytes[9..20].iter())
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        bytes[8] = (!sum20).wrapping_add(1);
+        bytes[20..24].copy_from_slice(&36u32.to_le_bytes());
+        bytes[24..32].copy_from_slice(&0xDEAD_BEEF_CAFE_BABEu64.to_le_bytes());
+        let sum36: u8 = bytes[..28]
+            .iter()
+            .chain(bytes[29..36].iter())
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        bytes[28] = (!sum36).wrapping_add(1);
+        bytes
+    }
+
+    #[test]
+    fn v1_rsdp_has_valid_checksum() {
+        let bytes = build_rsdp_v1();
+        assert!(checksum_ok(&bytes[..20]));
+        assert_eq!(bytes[15], 1);
+    }
+
+    #[test]
+    fn v2_rsdp_has_valid_checksums() {
+        let bytes = build_rsdp_v2();
+        assert!(checksum_ok(&bytes[..20]));
+        assert!(checksum_ok(&bytes[..36]));
+        assert_eq!(bytes[15], 2);
+    }
+
+    #[test]
+    fn bad_checksum_is_rejected() {
+        let mut bytes = build_rsdp_v1();
+        bytes[10] ^= 0xFF;
+        assert!(!checksum_ok(&bytes[..20]));
+    }
+}
