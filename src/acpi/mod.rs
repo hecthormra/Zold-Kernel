@@ -171,10 +171,13 @@ fn scan_rsdp() -> Result<u64, AcpiError> {
 pub fn find_rsdp(bootloader_rsdp: Option<u64>) -> Result<Rsdp, AcpiError> {
     if let Some(phys) = bootloader_rsdp {
         if phys != 0 {
+            crate::println!("[acpi] using bootloader-provided RSDP at {:#010x}", phys);
             return validate_rsdp(phys);
         }
     }
+    crate::println!("[acpi] scanning legacy BIOS areas for RSDP...");
     let phys = scan_rsdp()?;
+    crate::println!("[acpi] RSDP found via scan at {:#010x} (rev={})", phys, validate_rsdp(phys)?.revision);
     validate_rsdp(phys)
 }
 
@@ -189,22 +192,16 @@ pub fn find_rsdp(bootloader_rsdp: Option<u64>) -> Result<Rsdp, AcpiError> {
 ///
 /// Returns true when the power-off sequence was initiated, false when ACPI
 /// is not available or the registers could not be programmed.
-///
-/// Attempt a software power-off through ACPI.
-///
-/// 1. Locate RSDP → FADT → \_S5 to obtain the PM1 register blocks and the
-///    SLP_TYP values.
-/// 2. If SCI_EN (bit 0 of PM1a_CNT) is clear and SMI_CMD is non-zero, write
-///    ACPI_ENABLE to SMI_CMD and poll until SCI_EN is set (with timeout).
-/// 3. Write (SLP_TYPa << 10) | SLP_EN to PM1a_CNT, and the equivalent with
-///    SLP_TYPb to PM1b_CNT if present.
-///
-/// Returns true when the power-off sequence was initiated, false when ACPI
-/// is not available or the registers could not be programmed.
 pub fn attempt_power_off() -> bool {
     let rsdp = match find_rsdp(bootloader_rsdp()) {
-        Ok(r) => r,
-        Err(_) => return false,
+        Ok(r) => {
+            crate::println!("[acpi] RSDP at {:#010x} rev={}", r.phys, r.revision);
+            r
+        }
+        Err(e) => {
+            crate::println!("[acpi] RSDP not found: {:?}", e);
+            return false;
+        }
     };
     let fadt = match crate::acpi::fadt::find_fadt(rsdp) {
         Ok(f) => f,
@@ -213,13 +210,27 @@ pub fn attempt_power_off() -> bool {
         // RSDP whose RSDT does not list the FADT).
         Err(_) => match crate::acpi::fadt::scan_for_fadt() {
             Ok(f) => f,
-            Err(_) => return false,
+            Err(e) => {
+                crate::println!("[acpi] FADT not found: {:?}", e);
+                return false;
+            }
         },
     };
+    crate::println!(
+        "[acpi] FADT: PM1a={:#06x} PM1b={:#06x} SMI_CMD={:#06x} rev={} DSDT={:#010x}",
+        fadt.pm1a_cnt_blk, fadt.pm1b_cnt_blk, fadt.smi_cmd, fadt.revision, fadt.dsdt_phys
+    );
     let s5 = match crate::acpi::dsdt::parse_s5(&fadt) {
         Ok(s) => s,
-        Err(_) => return false,
+        Err(e) => {
+            crate::println!("[acpi] \\_S5 not found: {:?}", e);
+            return false;
+        }
     };
+    crate::println!(
+        "[acpi] \\_S5: SLP_TYPa={} SLP_TYPb={}",
+        s5.slp_typa, s5.slp_typb
+    );
 
     let pm1a = fadt.pm1a_cnt_blk;
     let pm1b = fadt.pm1b_cnt_blk;
@@ -229,13 +240,16 @@ pub fn attempt_power_off() -> bool {
     // Enable SCI if it is not already enabled.
     if smi != 0 && acpi_enable != 0 {
         let mut sci = unsafe { port::inw(pm1a) };
+        crate::println!("[acpi] PM1a_CNT initial value: {:#06x}", sci);
         if sci & 1 == 0 {
+            crate::println!("[acpi] enabling SCI via SMI_CMD {:#06x} = {:#04x}", smi, acpi_enable);
             // SAFETY: SMI_CMD comes from a validated FADT.
             unsafe { port::outb(smi, acpi_enable) };
             // Poll for SCI_EN with a short timeout.
             for _ in 0..10_000 {
                 sci = unsafe { port::inw(pm1a) };
                 if sci & 1 != 0 {
+                    crate::println!("[acpi] SCI enabled");
                     break;
                 }
                 // Small delay.
@@ -243,17 +257,21 @@ pub fn attempt_power_off() -> bool {
                     core::hint::spin_loop();
                 }
             }
+        } else {
+            crate::println!("[acpi] SCI already enabled");
         }
     }
 
     // SLP_TYP << 10 | SLP_EN (bit 13).
     let slp_en = 1u16 << 13;
     let val_a = ((s5.slp_typa as u16) << 10) | slp_en;
+    crate::println!("[acpi] writing PM1a_CNT {:#06x} = {:#06x}", pm1a, val_a);
     // SAFETY: PM1a_CNT_BLK comes from a validated FADT.
     unsafe { port::outw(pm1a, val_a) };
 
     if pm1b != 0 {
         let val_b = ((s5.slp_typb as u16) << 10) | slp_en;
+        crate::println!("[acpi] writing PM1b_CNT {:#06x} = {:#06x}", pm1b, val_b);
         // SAFETY: PM1b_CNT_BLK comes from a validated FADT.
         unsafe { port::outw(pm1b, val_b) };
     }

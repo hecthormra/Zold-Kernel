@@ -6,7 +6,6 @@
 //! program the PM1 control registers for power-off.
 
 use crate::acpi::fadt::Fadt;
-use crate::acpi::Rsdp;
 use crate::boot::phys_to_virt;
 
 const S5_NAME: &[u8; 4] = b"_S5_";
