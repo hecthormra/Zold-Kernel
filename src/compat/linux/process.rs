@@ -880,6 +880,45 @@ pub fn sys_rt_sigprocmask(
     Ok(0)
 }
 
+/// `sigaltstack(ss, old_ss)`: get/set the alternate signal stack for the
+/// current process.  When an alternate stack is active and a signal is
+/// delivered, the signal context is built on `ss_sp + ss_size` instead of the
+/// regular user stack.
+pub fn sys_sigaltstack(ss_ptr: u64, old_ss_ptr: u64) -> Result<i64, i64> {
+    let me = current_pid();
+    let ctx = match proc_table_find(me) {
+        Some(c) => c,
+        None => return Err(ESRCH),
+    };
+
+    // Return the current altstack if requested.
+    if old_ss_ptr != 0 {
+        let alt = ctx.sig_altstack;
+        write_u64_user(old_ss_ptr, alt.ss_sp)?;
+        write_u64_user(old_ss_ptr + 8, alt.ss_flags as u64)?;
+        write_u64_user(old_ss_ptr + 16, alt.ss_size)?;
+    }
+
+    // Install the new altstack if requested.
+    if ss_ptr != 0 {
+        let ss = SigAltStack {
+            ss_sp: read_u64_user(ss_ptr)?,
+            ss_flags: read_u64_user(ss_ptr + 8)? as i32,
+            ss_size: read_u64_user(ss_ptr + 16)?,
+        };
+        // Cannot modify the altstack while it is in use.
+        if (ctx.sig_altstack.ss_flags & SS_ONSTACK as i32) != 0
+            && (ss.ss_flags & SS_DISABLE as i32) == 0
+        {
+            return Err(EINVAL);
+        }
+        proc_table_update(me, |c| {
+            c.sig_altstack = ss;
+        })?;
+    }
+    Ok(0)
+}
+
 /// `rt_sigreturn()`: return from a signal handler.  Restores the register
 /// state and signal mask saved on the user stack by the signal delivery path,
 /// then resumes execution where it was interrupted.  Never returns to the
@@ -1351,6 +1390,10 @@ pub struct UserContext {
     /// SIG_DFL` means default action, `SIG_IGN` means ignore, otherwise the
     /// handler address.
     pub sig_actions: [SigAction; 65],
+    /// Alternate signal stack (sigaltstack).  When `ss_flags & SS_DISABLE ==
+    /// 0` and `ss_flags & SS_ONSTACK != 0`, signal delivery uses `ss_sp` +
+    /// `ss_size` as the stack top instead of the regular user stack.
+    pub sig_altstack: SigAltStack,
 }
 
 enum Pending {
@@ -1741,6 +1784,7 @@ impl UserContext {
             sig_mask: 0,
             sig_pending: 0,
             sig_actions: [SigAction::default(); 65],
+            sig_altstack: SigAltStack::default(),
         })
     }
 
@@ -2323,6 +2367,7 @@ impl UserContext {
             sig_mask: self.sig_mask,
             sig_pending: 0,
             sig_actions: self.sig_actions,
+            sig_altstack: self.sig_altstack,
         })
     }
 
@@ -3592,6 +3637,7 @@ mod tests {
             sig_mask: 0,
             sig_pending: 0,
             sig_actions: [SigAction::default(); 65],
+            sig_altstack: SigAltStack::default(),
             pml4_phys: 0,
         };
         let _ = &mut context;

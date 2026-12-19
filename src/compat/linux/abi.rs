@@ -85,6 +85,7 @@ pub const SYS_CLOCK_GETTIME: u64 = 228;
 pub const SYS_CLOCK_NANOSLEEP: u64 = 230;
 pub const SYS_EXIT_GROUP: u64 = 231;
 pub const SYS_CLONE: u64 = 56;
+pub const SYS_SIGALTSTACK: u64 = 131;
 pub const SYS_KILL: u64 = 62;
 pub const SYS_RT_SIGRETURN: u64 = 300;
 pub const SYS_OPENAT: u64 = 257;
@@ -217,6 +218,19 @@ pub struct SigAction {
     pub flags: u64,
     pub restorer: u64,
     pub mask: u64, // signal mask applied while running the handler
+}
+
+/// `sigaltstack` flags.
+pub const SS_ONSTACK: u64 = 0x00000001;
+pub const SS_DISABLE: u64 = 0x00000002;
+
+/// `struct sigaltstack` (x86_64 layout, 24 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SigAltStack {
+    pub ss_sp: u64,
+    pub ss_flags: i32,
+    pub ss_size: u64,
 }
 
 // ---------------------------------------------------------------------------
