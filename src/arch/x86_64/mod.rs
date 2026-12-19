@@ -156,6 +156,11 @@ pub unsafe fn enter_user_mode(entry: u64, stack_top: u64) -> i32 {
 /// Must only be called from the syscall dispatcher while a user process is
 /// active.
 pub unsafe fn exit_user_mode(code: i32) -> ! {
+    // Restore the kernel PML4 before returning to the loader; the process's
+    // low-half mappings must no longer be active in the kernel.
+    crate::arch::x86_64::paging::write_cr3(
+        crate::arch::x86_64::paging::kernel_pml4(),
+    );
     // SAFETY: the caller is the syscall handler for an active user process.
     unsafe { zold_user_exit(code) }
 }

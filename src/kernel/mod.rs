@@ -111,6 +111,8 @@ pub fn boot(magic: u32, info_ptr: u32) -> ! {
     );
 
     arch::x86_64::paging::remove_identity_map();
+    // Save the kernel PML4 so user processes can be cloned from it later.
+    arch::x86_64::paging::init_kernel_pml4();
     println!(
         "[mem] low identity map removed; direct map active={}",
         arch::x86_64::paging::direct_map_active()

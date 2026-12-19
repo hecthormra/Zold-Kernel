@@ -510,6 +510,10 @@ pub enum FdKind {
 }
 
 pub struct UserContext {
+    /// Physical address of this process's PML4.  Loaded into CR3 whenever the
+    /// process runs in ring 3; the clone shares the kernel's direct-map
+    /// mappings so the kernel remains reachable during syscalls.
+    pml4_phys: u64,
     pages: Vec<PageRec>,
     fds: Vec<Option<usize>>,
     cwd: String,
@@ -607,12 +611,17 @@ pub fn run_with_env(path: &str, args: &[&str], envp: &[&str]) -> Result<i32, Pro
 
     loop {
         let status = {
-            let fs_base = CURRENT
-                .lock()
-                .as_ref()
-                .map(|context| context.fs_base)
-                .unwrap_or(0);
+            let (pml4_phys, fs_base) = {
+                let guard = CURRENT.lock();
+                let context = guard.as_ref().ok_or(ProcessError::Internal)?;
+                (context.pml4_phys, context.fs_base)
+            };
             super::set_fs_base(fs_base);
+            // Switch to this process's address space before entering ring 3.
+            // The cloned PML4 retains the kernel's higher-half mappings, so
+            // syscalls and interrupts continue to reach kernel code and data
+            // until `exit_user_mode` restores the kernel PML4.
+            paging::write_cr3(pml4_phys);
             // SAFETY: the current context's pages are mapped with PTE_USER.
             match enter {
                 Enter::Fresh(entry, stack) => unsafe { enter_user_mode(entry, stack) },
@@ -865,7 +874,13 @@ impl UserContext {
         fds.push(Some(0));
         fds.push(Some(1));
         fds.push(Some(2));
+        // Clone the kernel PML4 so the process address space shares the
+        // kernel's direct-map mappings (reachable during syscalls) while
+        // the low half starts empty for the process's own pages.
+        let pml4_phys = paging::clone_kernel_pml4()
+            .expect("failed to clone kernel PML4 for user process");
         Self {
+            pml4_phys,
             pages: Vec::new(),
             fds,
             cwd: String::from("/"),
@@ -1274,7 +1289,7 @@ impl UserContext {
                 return Err(ProcessError::InvalidExecutable);
             }
             for page in (start..end).step_by(PAGE_SIZE as usize) {
-                self.ensure_page(page, !segment.executable())?;
+                self.ensure_page(page, !segment.executable(), self.pml4_phys)?;
             }
         }
 
@@ -1282,7 +1297,7 @@ impl UserContext {
             for index in 0..segment.filesz {
                 let offset = segment.offset + index;
                 let byte = *data.get(offset as usize).ok_or(ProcessError::InvalidExecutable)?;
-                self.write_byte(segment.vaddr + index, byte)?;
+                self.write_byte(segment.vaddr + index, byte, self.pml4_phys)?;
             }
         }
         Ok(())
@@ -1295,7 +1310,7 @@ impl UserContext {
         // ring 3 (SIGSEGV-like) instead of corrupting adjacent memory.
         paging::register_guard_page(STACK_BOTTOM, paging::GUARD_KIND_STACK);
         for page in (STACK_BOTTOM + PAGE_SIZE..USER_STACK_TOP).step_by(PAGE_SIZE as usize) {
-            self.ensure_page(page, true)?;
+            self.ensure_page(page, true, self.pml4_phys)?;
         }
         Ok(())
     }
@@ -1313,16 +1328,21 @@ impl UserContext {
             return Err(ProcessError::InvalidExecutable);
         }
         for index in 0..pages {
-            self.ensure_page(USER_PHDR_BASE + index as u64 * PAGE_SIZE, true)?;
+            self.ensure_page(USER_PHDR_BASE + index as u64 * PAGE_SIZE, true, self.pml4_phys)?;
         }
         for (index, &byte) in bytes.iter().enumerate() {
-            self.write_byte(USER_PHDR_BASE + index as u64, byte)?;
+            self.write_byte(USER_PHDR_BASE + index as u64, byte, self.pml4_phys)?;
         }
         Ok(USER_PHDR_BASE)
     }
 
-    fn ensure_page(&mut self, virt: u64, no_execute: bool) -> Result<(), ProcessError> {
-        if paging::translate_user(virt).is_some() {
+    fn ensure_page(
+        &mut self,
+        virt: u64,
+        no_execute: bool,
+        pml4: u64,
+    ) -> Result<(), ProcessError> {
+        if paging::translate_user_in(virt, pml4).is_some() {
             return Ok(());
         }
         let frame = memory::allocate_frame().ok_or(ProcessError::OutOfMemory)?;
@@ -1334,7 +1354,7 @@ impl UserContext {
         if no_execute && crate::cpu::nx_enabled() {
             flags |= PTE_NO_EXECUTE;
         }
-        if let Err(error) = paging::map_page(virt, frame.start_address(), flags) {
+        if let Err(error) = paging::map_page_in(virt, frame.start_address(), flags, pml4) {
             let _ = memory::deallocate_frame(frame);
             return Err(ProcessError::Map(error));
         }
@@ -1347,30 +1367,30 @@ impl UserContext {
         Ok(())
     }
 
-    fn write_byte(&self, virt: u64, byte: u8) -> Result<(), ProcessError> {
-        let phys = paging::translate_user(virt).ok_or(ProcessError::InvalidExecutable)?;
-        // SAFETY: `translate_user` validated the mapping and the direct map
+    fn write_byte(&self, virt: u64, byte: u8, pml4: u64) -> Result<(), ProcessError> {
+        let phys = paging::translate_user_in(virt, pml4).ok_or(ProcessError::InvalidExecutable)?;
+        // SAFETY: `translate_user_in` validated the mapping and the direct map
         // aliases the user frame.
         unsafe { core::ptr::write_volatile(phys_to_virt(phys) as *mut u8, byte) };
         Ok(())
     }
 
-    fn write_bytes(&self, mut virt: u64, bytes: &[u8]) -> Result<(), ProcessError> {
+    fn write_bytes(&self, mut virt: u64, bytes: &[u8], pml4: u64) -> Result<(), ProcessError> {
         for &byte in bytes {
-            self.write_byte(virt, byte)?;
+            self.write_byte(virt, byte, pml4)?;
             virt += 1;
         }
         Ok(())
     }
 
-    fn write_u64(&self, virt: u64, value: u64) -> Result<(), ProcessError> {
-        self.write_bytes(virt, &value.to_le_bytes())
+    fn write_u64(&self, virt: u64, value: u64, pml4: u64) -> Result<(), ProcessError> {
+        self.write_bytes(virt, &value.to_le_bytes(), pml4)
     }
 
     fn unmap_all_pages(&mut self) {
         for rec in &mut self.pages {
             if rec.mapped {
-                let _ = paging::unmap_page(rec.virt);
+                let _ = paging::unmap_page_in(rec.virt, self.pml4_phys);
                 rec.mapped = false;
             }
         }
@@ -1379,7 +1399,7 @@ impl UserContext {
     fn remap_all_pages(&mut self) -> Result<(), ProcessError> {
         for rec in &mut self.pages {
             if !rec.mapped {
-                paging::map_page(rec.virt, rec.phys, rec.flags)?;
+                paging::map_page_in(rec.virt, rec.phys, rec.flags, self.pml4_phys)?;
                 rec.mapped = true;
             }
         }
@@ -1389,7 +1409,7 @@ impl UserContext {
     fn release_pages(&mut self) {
         for rec in self.pages.drain(..) {
             if rec.mapped {
-                let _ = paging::unmap_page(rec.virt);
+                let _ = paging::unmap_page_in(rec.virt, self.pml4_phys);
             }
             if let Some(frame) = PhysFrame::from_address(rec.phys) {
                 let _ = memory::deallocate_frame(frame);
@@ -1409,6 +1429,7 @@ impl UserContext {
     fn release_all(&mut self) {
         self.release_pages();
         self.close_all_fds();
+        paging::destroy_user_pml4(self.pml4_phys);
     }
 
     fn fork_child(
@@ -1416,8 +1437,9 @@ impl UserContext {
         mut child_pages: Vec<PageRec>,
         child_pid: u64,
     ) -> Result<UserContext, ProcessError> {
+        let child_pml4 = paging::clone_kernel_pml4()?;
         for rec in &mut child_pages {
-            paging::map_page(rec.virt, rec.phys, rec.flags)?;
+            paging::map_page_in(rec.virt, rec.phys, rec.flags, child_pml4)?;
             rec.mapped = true;
         }
         {
@@ -1429,6 +1451,7 @@ impl UserContext {
             }
         }
         Ok(UserContext {
+            pml4_phys: child_pml4,
             pages: child_pages,
             fds: self.fds.clone(),
             cwd: self.cwd.clone(),
@@ -1472,8 +1495,8 @@ impl UserContext {
             if sp < STACK_BOTTOM {
                 return Err(ProcessError::StackOverflow);
             }
-            self.write_bytes(sp, bytes)?;
-            self.write_byte(sp + bytes.len() as u64, 0)?;
+            self.write_bytes(sp, bytes, self.pml4_phys)?;
+            self.write_byte(sp + bytes.len() as u64, 0, self.pml4_phys)?;
             pointers.push(sp);
         }
         pointers.reverse();
@@ -1490,8 +1513,8 @@ impl UserContext {
             if sp < STACK_BOTTOM {
                 return Err(ProcessError::StackOverflow);
             }
-            self.write_bytes(sp, bytes)?;
-            self.write_byte(sp + bytes.len() as u64, 0)?;
+            self.write_bytes(sp, bytes, self.pml4_phys)?;
+            self.write_byte(sp + bytes.len() as u64, 0, self.pml4_phys)?;
             env_pointers.push(sp);
         }
         env_pointers.reverse();
@@ -1503,7 +1526,7 @@ impl UserContext {
         if sp < STACK_BOTTOM {
             return Err(ProcessError::StackOverflow);
         }
-        self.write_bytes(sp, platform)?;
+        self.write_bytes(sp, platform, self.pml4_phys)?;
         let platform_ptr = sp;
 
         sp = sp.checked_sub(16).ok_or(ProcessError::StackOverflow)?;
@@ -1519,7 +1542,7 @@ impl UserContext {
             random ^= random << 13;
             random ^= random >> 7;
             random ^= random << 17;
-            self.write_byte(random_ptr + index, random as u8)?;
+            self.write_byte(random_ptr + index, random as u8, self.pml4_phys)?;
         }
 
         sp &= !0xF;
@@ -1556,27 +1579,27 @@ impl UserContext {
         }
 
         let mut cursor = base;
-        self.write_u64(cursor, argv.len() as u64)?;
+        self.write_u64(cursor, argv.len() as u64, self.pml4_phys)?;
         cursor += 8;
         for &pointer in &pointers {
-            self.write_u64(cursor, pointer)?;
+            self.write_u64(cursor, pointer, self.pml4_phys)?;
             cursor += 8;
         }
-        self.write_u64(cursor, 0)?; // argv terminator
+        self.write_u64(cursor, 0, self.pml4_phys)?; // argv terminator
         cursor += 8;
         for &pointer in &env_pointers {
-            self.write_u64(cursor, pointer)?;
+            self.write_u64(cursor, pointer, self.pml4_phys)?;
             cursor += 8;
         }
-        self.write_u64(cursor, 0)?; // envp terminator
+        self.write_u64(cursor, 0, self.pml4_phys)?; // envp terminator
         cursor += 8;
         for &(key, value) in &auxv {
-            self.write_u64(cursor, key)?;
-            self.write_u64(cursor + 8, value)?;
+            self.write_u64(cursor, key, self.pml4_phys)?;
+            self.write_u64(cursor + 8, value, self.pml4_phys)?;
             cursor += 16;
         }
-        self.write_u64(cursor, AT_NULL)?;
-        self.write_u64(cursor + 8, 0)?;
+        self.write_u64(cursor, AT_NULL, self.pml4_phys)?;
+        self.write_u64(cursor + 8, 0, self.pml4_phys)?;
 
         let _ = execfn;
         Ok(base)
@@ -2502,7 +2525,7 @@ impl UserContext {
         let target = (requested + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         if target > self.heap_end {
             for page in (self.heap_end..target).step_by(PAGE_SIZE as usize) {
-                if self.ensure_page(page, true).is_err() {
+                if self.ensure_page(page, true, self.pml4_phys).is_err() {
                     return self.heap_end;
                 }
             }
@@ -2555,12 +2578,12 @@ impl UserContext {
             return Err(ENOMEM);
         }
         for page in (base..end).step_by(PAGE_SIZE as usize) {
-            if paging::translate_user(page).is_some() {
+            if paging::translate_user_in(page, self.pml4_phys).is_some() {
                 return Err(ENOMEM);
             }
         }
         for page in (base..end).step_by(PAGE_SIZE as usize) {
-            if self.ensure_page(page, true).is_err() {
+            if self.ensure_page(page, true, self.pml4_phys).is_err() {
                 // Roll back everything this call managed to map so a failed
                 // large request leaves no partial mapping or leaked frames.
                 self.release_range(base, end);
@@ -2588,7 +2611,7 @@ impl UserContext {
             if rec.virt >= start && rec.virt < end {
                 self.pages.remove(index);
                 if rec.mapped {
-                    let _ = paging::unmap_page(rec.virt);
+                    let _ = paging::unmap_page_in(rec.virt, self.pml4_phys);
                 }
                 if let Some(frame) = PhysFrame::from_address(rec.phys) {
                     let _ = memory::deallocate_frame(frame);
@@ -2706,6 +2729,7 @@ mod tests {
             sgid: 0,
             groups: Vec::new(),
             pending_wait: None,
+            pml4_phys: 0,
         };
         let _ = &mut context;
         context
