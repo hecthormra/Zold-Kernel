@@ -684,6 +684,7 @@ pub fn sys_clone(
     let share_fs = flags & CLONE_FS != 0;
     let share_files = flags & CLONE_FILES != 0;
     let share_sighand = flags & CLONE_SIGHAND != 0;
+    let share_thread = flags & CLONE_THREAD != 0;
     let _ = share_vm; // VM sharing not yet distinguished from copy.
     if !share_fs {
         child.cwd = parent.cwd.clone();
@@ -696,6 +697,11 @@ pub fn sys_clone(
         child.sig_mask = parent.sig_mask;
         child.sig_pending = parent.sig_pending;
         child.sig_actions = parent.sig_actions;
+    }
+    // Threads in the same group share the leader's tgid; exit_group
+    // terminates the whole group.
+    if share_thread {
+        child.tgid = parent.tgid;
     }
 
     // Set up the child's initial registers: it starts at the same instruction
@@ -731,10 +737,40 @@ pub fn sys_clone(
 pub fn sys_exit_group(status: i32) -> ! {
     let me = current_pid();
     if me != 0 {
-        let _ = proc_table_update(me, |ctx| {
-            ctx.state = ProcessState::Zombie;
-            ctx.saved_regs = None;
-        });
+        // Determine the thread group id of the calling process.
+        let tgid = {
+            let table = PROCESS_TABLE.lock();
+            table.iter().find(|ctx| ctx.pid == me).map(|ctx| ctx.tgid)
+        };
+        // Mark every process in the same thread group as Zombie so that
+        // exit_group terminates the whole group, not just the caller.
+        if let Some(tgid) = tgid {
+            let victims: Vec<u64> = {
+                let table = PROCESS_TABLE.lock();
+                table
+                    .iter()
+                    .filter(|ctx| ctx.tgid == tgid)
+                    .map(|ctx| ctx.pid)
+                    .collect()
+            };
+            for pid in victims {
+                let _ = proc_table_update(pid, |ctx| {
+                    ctx.state = ProcessState::Zombie;
+                    ctx.saved_regs = None;
+                });
+                // Wake any parent blocked in wait4 for this child.
+                if let Some(parent_pid) = {
+                    let table = PROCESS_TABLE.lock();
+                    table.iter().find(|ctx| ctx.pid == pid).map(|ctx| ctx.ppid)
+                } {
+                    let _ = proc_table_update(parent_pid, |parent| {
+                        if parent.pending_wait.is_none() {
+                            parent.pending_wait = Some((pid, status));
+                        }
+                    });
+                }
+            }
+        }
     }
     // SAFETY: called only from the syscall dispatcher for an active process.
     unsafe { crate::arch::x86_64::exit_user_mode(status) }
@@ -1367,6 +1403,10 @@ pub struct UserContext {
     pub fs_base: u64,
     pub pid: u64,
     pub ppid: u64,
+    /// Thread group leader pid.  Equals `pid` for the group leader; threads
+    /// created with `CLONE_THREAD` share the leader's `tgid`.  `exit_group`
+    /// terminates every process in the same thread group.
+    pub tgid: u64,
     /// Lifecycle state.  Exactly one process may be `Running` at a time.
     pub state: ProcessState,
     /// Top of this process's private kernel stack (used as TSS.RSP0 on
@@ -1776,6 +1816,7 @@ impl UserContext {
             fs_base: 0,
             pid,
             ppid,
+            tgid: pid,
             state: ProcessState::Ready,
             kernel_stack_top,
             ruid: 0,
@@ -2359,6 +2400,7 @@ impl UserContext {
             fs_base: self.fs_base,
             pid: child_pid,
             ppid: self.pid,
+            tgid: child_pid,
             state: ProcessState::Ready,
             kernel_stack_top,
             ruid: self.ruid,
@@ -3629,6 +3671,7 @@ mod tests {
             fs_base: 0,
             pid: 1,
             ppid: 0,
+            tgid: 1,
             state: ProcessState::Ready,
             kernel_stack_top: 0,
             ruid: 0,
