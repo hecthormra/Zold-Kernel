@@ -987,6 +987,21 @@ pub fn sys_rt_sigsuspend(user_mask_ptr: u64, _sigsetsize: u64) -> Result<i64, i6
     }
 }
 
+/// `sigpending(set)`: returns the set of pending signals for the calling
+/// process, written to the `sigset_t` at `set_ptr`.
+pub fn sys_sigpending(set_ptr: u64) -> Result<i64, i64> {
+    let me = current_pid();
+    if me == 0 {
+        return Err(ESRCH);
+    }
+    let ctx = match proc_table_find(me) {
+        Some(c) => c,
+        None => return Err(ESRCH),
+    };
+    write_u64_user(set_ptr, ctx.sig_pending)?;
+    Ok(0)
+}
+
 /// `rt_sigreturn()`: return from a signal handler.  Restores the register
 /// state and signal mask saved on the user stack by the signal delivery path,
 /// then resumes execution where it was interrupted.  Never returns to the
