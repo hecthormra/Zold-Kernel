@@ -4,6 +4,7 @@
 //! dispatches CPU exceptions, hardware IRQs and the reserved syscall gate.
 
 use crate::arch::x86_64::{disable_interrupts, enable_interrupts, gdt, idt, paging};
+use crate::compat::linux::abi::{SIGILL, SIGTRAP, SIGFPE, SIGSEGV, SIGBUS};
 use crate::compat::linux::process;
 use crate::console;
 use crate::drivers::{keyboard, lapic, pit};
@@ -123,14 +124,21 @@ fn handle_irq(irq: u8) {
     pic::eoi(irq);
 }
 
-fn handle_exception(frame: &InterruptFrame) {
+fn handle_exception(frame: &mut InterruptFrame) {
     unsafe { disable_interrupts() };
 
     let vector = frame.vector as usize;
 
-    // A fault raised at CPL3 belongs to the user program.  Terminate it instead
-    // of taking down the kernel, mirroring the way Linux delivers SIGSEGV.
+    // A fault raised at CPL3 belongs to the user program.  If the process has
+    // installed a signal handler for the corresponding signal, deliver it
+    // instead of terminating the process.  Otherwise fall back to the default
+    // action (terminate with 128 + vector).
     if frame.cs & 3 == 3 {
+        if let Some(sig) = exception_to_signal(vector) {
+            if process::deliver_signal_to_user_frame(frame, sig) {
+                return;
+            }
+        }
         console::panic_print(format_args!(
             "\n[user] fatal {} at rip={:#018x} error={:#018x}\n",
             exception_name(vector),
@@ -222,6 +230,21 @@ fn handle_unknown(frame: &InterruptFrame) -> ! {
         frame.vector, frame.rip
     ));
     crate::arch::x86_64::halt_forever()
+}
+
+/// Map a CPU exception vector to the corresponding POSIX signal number.
+/// Returns `None` for exceptions that have no signal equivalent.
+fn exception_to_signal(vector: usize) -> Option<u64> {
+    match vector {
+        0 => Some(SIGFPE),   // #DE divide error
+        3 => Some(SIGTRAP),  // #BP breakpoint
+        6 => Some(SIGILL),   // #UD invalid opcode
+        7 => Some(SIGFPE),   // #MF x87 floating-point exception
+        13 => Some(SIGSEGV), // #GP general protection fault
+        14 => Some(SIGSEGV), // #PF page fault
+        17 => Some(SIGBUS),  // #AC alignment check
+        _ => None,
+    }
 }
 
 fn exception_name(vector: usize) -> &'static str {

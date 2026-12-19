@@ -945,6 +945,75 @@ pub fn sys_rt_sigreturn(frame: &mut InterruptFrame) -> ! {
     unsafe { crate::arch::x86_64::exit_user_mode(0) };
 }
 
+/// Deliver signal `sig` to the current process by rewriting `frame` to invoke
+/// its signal handler, with a signal context built on the user stack.
+/// Returns `true` when the signal was delivered (frame rewritten), `false`
+/// when the signal has the default action or is ignored.
+pub fn deliver_signal_to_user_frame(frame: &mut InterruptFrame, sig: u64) -> bool {
+    let me = current_pid();
+    if me == 0 {
+        return false;
+    }
+    let ctx = match proc_table_find(me) {
+        Some(c) => c,
+        None => return false,
+    };
+    let action = ctx.sig_actions[sig as usize];
+
+    // Default action: not delivered here (caller terminates the process).
+    if action.handler == SIG_DFL {
+        return false;
+    }
+    // Ignored: not delivered.
+    if action.handler == SIG_IGN {
+        return false;
+    }
+
+    // Build a signal context on the user stack: 160 bytes below RSP.
+    let mut rsp = frame.rsp;
+    rsp = rsp.checked_sub(160).expect("signal stack overflow");
+    rsp &= !0xF;
+
+    let cursor = rsp;
+    let _ = write_u64_user(cursor, frame.rip);
+    let _ = write_u64_user(cursor + 8, frame.rsp);
+    let _ = write_u64_user(cursor + 16, frame.rflags);
+    let _ = write_u64_user(cursor + 24, ctx.sig_mask);
+    let _ = write_u64_user(cursor + 32, frame.rax);
+    let _ = write_u64_user(cursor + 40, frame.rbx);
+    let _ = write_u64_user(cursor + 48, frame.rcx);
+    let _ = write_u64_user(cursor + 56, frame.rdx);
+    let _ = write_u64_user(cursor + 64, frame.rsi);
+    let _ = write_u64_user(cursor + 72, frame.rdi);
+    let _ = write_u64_user(cursor + 80, frame.rbp);
+    let _ = write_u64_user(cursor + 88, frame.r8);
+    let _ = write_u64_user(cursor + 96, frame.r9);
+    let _ = write_u64_user(cursor + 104, frame.r10);
+    let _ = write_u64_user(cursor + 112, frame.r11);
+    let _ = write_u64_user(cursor + 120, frame.r12);
+    let _ = write_u64_user(cursor + 128, frame.r13);
+    let _ = write_u64_user(cursor + 136, frame.r14);
+    let _ = write_u64_user(cursor + 144, frame.r15);
+
+    // Apply the handler's signal mask.
+    let new_mask = ctx.sig_mask | action.mask | sig_mask(sig);
+    let _ = proc_table_update(me, |c| {
+        c.sig_mask = new_mask & !(sig_mask(SIGKILL) | sig_mask(SIGSTOP));
+    });
+
+    // Rewrite the frame to invoke the handler.
+    frame.rsp = rsp;
+    frame.rip = action.handler;
+    frame.rdi = sig;
+    frame.rsi = rsp;
+    frame.rdx = 0;
+    frame.rcx = 0;
+    frame.r8 = 0;
+    frame.r9 = 0;
+
+    true
+}
+
 /// Read a u64 from user virtual address `virt` in the current process's
 /// address space.
 fn read_u64_user(virt: u64) -> Result<u64, i64> {
