@@ -786,6 +786,30 @@ pub fn with_context<R>(f: impl FnOnce(&mut UserContext) -> R) -> Result<R, i64> 
     Ok(f(context))
 }
 
+/// Parse a `#!` shebang from the start of `data`.
+///
+/// Returns the interpreter path and an optional single argument (everything
+/// after it up to whitespace) from the first line.  Returns `None` when the
+/// file does not start with `#!` or when the interpreter is empty.
+fn shebang_target(data: &[u8]) -> Option<(&str, Option<&str>)> {
+    let rest = data.strip_prefix(b"#!")?;
+    let line_end = rest
+        .iter()
+        .position(|&b| b == b'\n' || b == b'\r')
+        .unwrap_or(rest.len());
+    let line = &rest[..line_end];
+    // Strip a trailing '\r' (CRLF shebangs).
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let text = core::str::from_utf8(line).ok()?;
+    let mut parts = text.split_whitespace();
+    let interpreter = parts.next()?;
+    if interpreter.is_empty() {
+        return None;
+    }
+    let argument = parts.next();
+    Some((interpreter, argument))
+}
+
 /// Validate that `path` names a loadable ELF for the active process.
 ///
 /// `execve` must fail synchronously for missing or non-ELF images: the
@@ -801,6 +825,21 @@ pub fn validate_exec(path: &str) -> Result<(), i64> {
         let meta = root::lookup(resolved.as_str()).ok_or(ENOENT)?;
         context.check_access(meta.mode, meta.uid, meta.gid, PERM_EXEC)
     })??;
+    if shebang_target(&data).is_some() {
+        // Script: validate that its interpreter is a real ELF image so
+        // missing/incorrect shebangs fail at execve time rather than after
+        // a context switch.
+        let (interpreter, _arg) = shebang_target(&data).unwrap();
+        let interp_resolved = with_context(|context| context.resolve(interpreter))
+            .map_err(|_| ENOEXEC)?;
+        let (interp_data, _interp_mode) = root::find(&interp_resolved).ok_or(ENOEXEC)?;
+        if shebang_target(&interp_data).is_some() {
+            // Interpreter is itself a script; fall through to let the
+            // runtime resolve it (bounded by load_image_shebang's flag).
+            return Ok(());
+        }
+        return elf::parse(&interp_data).map(|_| ()).map_err(|_| ENOEXEC);
+    }
     elf::parse(&data).map(|_| ()).map_err(|_| ENOEXEC)
 }
 
@@ -1182,8 +1221,41 @@ impl UserContext {
         argv: &[String],
         envp: &[String],
     ) -> Result<(u64, u64), ProcessError> {
+        self.load_image_shebang(execfn, argv, envp, true)
+    }
+
+    /// Load an executable, honouring a `#!` shebang on the first line.
+    ///
+    /// Kernel scripts (`#!/bin/ksh`, `#!/bin/sh`, ...) are re-executed
+    /// through their interpreter with the script as the first argument.
+    /// `allow_shebang` guards against infinite recursion when the
+    /// interpreter is itself a script.
+    fn load_image_shebang(
+        &mut self,
+        execfn: &str,
+        argv: &[String],
+        envp: &[String],
+        allow_shebang: bool,
+    ) -> Result<(u64, u64), ProcessError> {
         let resolved = self.resolve(execfn);
         let (data, _mode) = root::find(resolved.as_str()).ok_or(ProcessError::NotFound)?;
+        if allow_shebang {
+            if let Some((interpreter, interpreter_arg)) = shebang_target(&data) {
+                let mut inner_argv: Vec<String> = Vec::with_capacity(argv.len() + 2);
+                inner_argv.push(String::from(interpreter));
+                if let Some(arg) = interpreter_arg {
+                    inner_argv.push(String::from(arg));
+                }
+                inner_argv.push(String::from(execfn));
+                inner_argv.extend(argv.iter().skip(1).cloned());
+                return self.load_image_shebang(
+                    &inner_argv[0],
+                    &inner_argv,
+                    envp,
+                    false,
+                );
+            }
+        }
         let image = elf::parse(&data)?;
         self.load_segments(&data, &image)?;
         self.map_stack()?;

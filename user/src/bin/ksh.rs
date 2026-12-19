@@ -503,6 +503,9 @@ struct Shell {
     exit_status: i32,
     return_flag: bool,
     return_status: i32,
+    break_flag: bool,
+    continue_flag: bool,
+    loop_depth: u8,
     call_depth: u8,
     source_depth: u8,
 }
@@ -526,6 +529,9 @@ impl Shell {
             exit_status: 0,
             return_flag: false,
             return_status: 0,
+            break_flag: false,
+            continue_flag: false,
+            loop_depth: 0,
             call_depth: 0,
             source_depth: 0,
         }
@@ -1855,12 +1861,19 @@ fn fork_wait_external_current(shell: &Shell, args: &Args) -> i32 {
 // Pure builtins
 // ---------------------------------------------------------------------------
 
+/// True when the current command is being parsed/executed inside a loop
+/// (while/until/for), so `break`/`continue` are meaningful.
+fn in_loop(shell: &Shell) -> bool {
+    shell.loop_depth > 0
+}
+
 fn is_builtin_name(name: &str) -> bool {
     matches!(
         name,
         ":" | "true" | "false" | "echo" | "pwd" | "cd" | "chdir" | "exit" | "export"
-            | "unset" | "set" | "shift" | "return" | "test" | "[" | "read" | "help"
-            | "version" | "jail" | "chroot" | "poweroff" | "reboot" | "halt"
+            | "unset" | "set" | "shift" | "return" | "break" | "continue" | "test"
+            | "[" | "read" | "help" | "version" | "jail" | "chroot" | "poweroff"
+            | "reboot" | "halt"
     )
 }
 
@@ -2175,6 +2188,22 @@ fn run_builtin_pure(shell: &mut Shell, cmd: &SimpleCommand) -> i32 {
             shell.return_status = code & 0xFF;
             code & 0xFF
         }
+        "break" => {
+            if shell.call_depth == 0 && !in_loop(shell) {
+                eprint("ksh: break: only meaningful in a loop\n");
+                return 2;
+            }
+            shell.break_flag = true;
+            0
+        }
+        "continue" => {
+            if shell.call_depth == 0 && !in_loop(shell) {
+                eprint("ksh: continue: only meaningful in a loop\n");
+                return 2;
+            }
+            shell.continue_flag = true;
+            0
+        }
         "test" => eval_test(shell, args, false),
         "[" => eval_test(shell, args, true),
         "read" => {
@@ -2280,6 +2309,55 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Consume tokens until a stop token, skipping over nested compound
+    /// commands.  Used after `break`/`continue` to leave the current list
+    /// without executing the remaining commands.
+    fn skip_to_stop(&mut self, stops: &[&str]) {
+        let mut if_depth: i32 = 0;
+        let mut loop_depth: i32 = 0;
+        let mut paren_depth: i32 = 0;
+        let mut brace_depth: i32 = 0;
+        loop {
+            self.skip_seps();
+            if self.at_eof() {
+                return;
+            }
+            if if_depth == 0 && loop_depth == 0 && paren_depth == 0 && brace_depth == 0
+                && self.at_stop(stops)
+            {
+                return;
+            }
+            match self.peek_kind() {
+                Some(TokenKind::Word) => {
+                    let word = self.peek().map(|t| t.text()).unwrap_or("");
+                    match word {
+                        "if" => if_depth += 1,
+                        "fi" => if_depth -= 1,
+                        "while" | "until" | "for" => loop_depth += 1,
+                        "done" => loop_depth -= 1,
+                        "case" => {}
+                        "esac" => {}
+                        "{" => brace_depth += 1,
+                        "}" => brace_depth -= 1,
+                        _ => {}
+                    }
+                    self.pos += 1;
+                }
+                Some(TokenKind::LParen) => {
+                    paren_depth += 1;
+                    self.pos += 1;
+                }
+                Some(TokenKind::RParen) => {
+                    paren_depth -= 1;
+                    self.pos += 1;
+                }
+                _ => {
+                    self.pos += 1;
+                }
+            }
+        }
+    }
+
     fn syntax_error(&mut self, message: &str) -> i32 {
         eprint("ksh: syntax error: ");
         eprint(message);
@@ -2314,6 +2392,12 @@ impl<'a> Parser<'a> {
                 self.shell.last_status = status;
             }
             if self.shell.should_exit || self.shell.return_flag {
+                break;
+            }
+            if run && (self.shell.break_flag || self.shell.continue_flag) {
+                // Skip the rest of the body up to (but not including) the
+                // loop's `done`; the loop construct consumes `done` itself.
+                self.skip_to_stop(stops);
                 break;
             }
             if self.at_eof() || self.at_stop(stops) {
@@ -3011,30 +3095,65 @@ impl<'a> Parser<'a> {
         }
         let mut status = 0i32;
         let mut iterations = 0u32;
+        self.shell.loop_depth = self.shell.loop_depth.saturating_add(1);
+        self.shell.break_flag = false;
+        self.shell.continue_flag = false;
         loop {
             let take_body = if until { cond != 0 } else { cond == 0 };
             if !take_body {
+                // Condition false: the body must not run, but we still have
+                // to consume it up to the loop's `done` so the trailing
+                // expect_word("done") below finds the right token.  With the
+                // condition false on the first check the parser is still at
+                // body_start, and previously it broke out expecting `done`
+                // right there -- producing "while without done" whenever a
+                // redirect followed the loop.  parse_list(false) is a pure
+                // parse (it respects `run` and never executes), so skipped
+                // commands have no side effects.
+                self.pos = body_start;
+                let _ = self.parse_list(&["done"], false, false);
                 break;
             }
             self.pos = body_start;
             status = self.parse_list(&["done"], false, true);
             iterations += 1;
             if self.shell.should_exit || self.shell.return_flag {
+                self.shell.loop_depth -= 1;
                 return status;
+            }
+            if self.shell.break_flag {
+                self.shell.break_flag = false;
+                if !self.expect_word("done") {
+                    return self.syntax_error("while without done");
+                }
+                self.shell.loop_depth -= 1;
+                return status;
+            }
+            if self.shell.continue_flag {
+                self.shell.continue_flag = false;
+                // Fall through and re-evaluate the condition below.  A
+                // `continue` must re-test the condition (re-reading for
+                // `while read`) instead of re-running the body with stale
+                // state -- otherwise it loops forever on the same line.
             }
             if iterations >= 100_000 {
                 eprint("ksh: loop iteration limit exceeded\n");
+                self.shell.loop_depth -= 1;
                 return 2;
             }
             self.pos = cond_start;
             cond = self.parse_list(&["do"], false, true);
             if self.shell.should_exit || self.shell.return_flag {
+                self.shell.loop_depth -= 1;
                 return status;
             }
             if !self.expect_word("do") {
-                return self.syntax_error("while without do");
+                self.syntax_error("while without do");
+                self.shell.loop_depth -= 1;
+                return 2;
             }
         }
+        self.shell.loop_depth -= 1;
         if !self.expect_word("done") {
             return self.syntax_error("while without done");
         }
@@ -3103,6 +3222,9 @@ impl<'a> Parser<'a> {
             return 2;
         }
         let mut status = 0i32;
+        self.shell.loop_depth = self.shell.loop_depth.saturating_add(1);
+        self.shell.break_flag = false;
+        self.shell.continue_flag = false;
         for index in 0..values.len() {
             let mut value_buf = [0u8; 128];
             let bytes = values.bytes(index);
@@ -3111,9 +3233,23 @@ impl<'a> Parser<'a> {
             self.pos = body_start;
             status = self.parse_list(&["done"], false, true);
             if self.shell.should_exit || self.shell.return_flag {
+                self.shell.loop_depth -= 1;
                 return status;
             }
+            if self.shell.break_flag {
+                self.shell.break_flag = false;
+                if !self.expect_word("done") {
+                    return self.syntax_error("for without done");
+                }
+                self.shell.loop_depth -= 1;
+                return status;
+            }
+            if self.shell.continue_flag {
+                self.shell.continue_flag = false;
+                continue;
+            }
         }
+        self.shell.loop_depth -= 1;
         if !self.expect_word("done") {
             return self.syntax_error("for without done");
         }
@@ -3145,6 +3281,12 @@ impl<'a> Parser<'a> {
             self.skip_seps();
             if self.consume_word("esac") {
                 break;
+            }
+            // `done` closing an enclosing while/for is not a case pattern:
+            // hand it back so the loop terminates cleanly (this matters when
+            // a redirect follows the loop's `done`).
+            if self.shell.loop_depth > 0 && self.at_word("done") {
+                return status;
             }
             if self.at_eof() {
                 return self.syntax_error("case without esac");

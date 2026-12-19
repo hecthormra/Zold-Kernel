@@ -11,6 +11,7 @@
 //! from (and flushed back to) the device on demand; unwritten sectors are
 //! never prefetched.
 
+use alloc::collections::BTreeMap;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -131,62 +132,57 @@ pub struct Stats {
 /// dirty sectors back to the device.  Each public filesystem operation ends
 /// with a flush so on-disk state is consistent after every call.
 struct CacheEntry {
-    lba: u64,
     sector: Sector,
     dirty: bool,
 }
 
 struct SectorCache {
     device: Box<dyn BlockDevice>,
-    data: Vec<CacheEntry>,
+    // Indexed by LBA: the cache can hold every sector of the 16 MiB image,
+    // so lookups must not be linear in the number of cached sectors.
+    entries: BTreeMap<u64, CacheEntry>,
 }
 
 impl SectorCache {
     fn new(device: Box<dyn BlockDevice>) -> Self {
         Self {
             device,
-            data: Vec::new(),
+            entries: BTreeMap::new(),
         }
     }
 
     /// Ensure sector `lba` is resident in the cache, loading it from the
     /// device on a cache miss.
     fn ensure(&mut self, lba: u64) -> Result<(), UfsError> {
-        if self.data.iter().any(|e| e.lba == lba) {
+        if self.entries.contains_key(&lba) {
             return Ok(());
         }
         let mut sector = [0u8; SECTOR_SIZE];
         if !self.device.read_sector(lba, &mut sector) {
             return Err(UfsError::Invalid);
         }
-        self.data.push(CacheEntry {
-            lba,
-            sector,
-            dirty: false,
-        });
+        self.entries.insert(lba, CacheEntry { sector, dirty: false });
         Ok(())
     }
 
     fn entry(&mut self, lba: u64) -> Result<&Sector, UfsError> {
         self.ensure(lba)?;
-        Ok(&self.data.iter().find(|e| e.lba == lba).unwrap().sector)
+        Ok(&self.entries.get(&lba).unwrap().sector)
     }
 
     /// Mark sector `lba` dirty and return a mutable reference to it.
     fn entry_mut(&mut self, lba: u64) -> Result<&mut Sector, UfsError> {
         self.ensure(lba)?;
-        if let Some(entry) = self.data.iter_mut().find(|e| e.lba == lba) {
-            entry.dirty = true;
-            return Ok(&mut entry.sector);
-        }
-        unreachable!("sector was just ensured");
+        let entry = self.entries.get_mut(&lba).unwrap();
+        entry.dirty = true;
+        Ok(&mut entry.sector)
     }
 
     /// Write all dirty sectors back to the device.
     fn flush(&mut self) -> Result<(), UfsError> {
-        for entry in self.data.iter_mut() {
+        for (&lba, entry) in self.entries.iter_mut() {
             if entry.dirty {
-                if !self.device.write_sector(entry.lba, &entry.sector) {
+                if !self.device.write_sector(lba, &entry.sector) {
                     return Err(UfsError::Invalid);
                 }
                 entry.dirty = false;
@@ -248,15 +244,17 @@ impl SectorCache {
             let amount = (end - pos).min(SECTOR_SIZE - within);
             if within == 0 && amount == SECTOR_SIZE {
                 // Whole sector: replace with zeros without a disk read.
-                if let Some(entry) = self.data.iter_mut().find(|e| e.lba == lba) {
+                if let Some(entry) = self.entries.get_mut(&lba) {
                     entry.sector = [0u8; SECTOR_SIZE];
                     entry.dirty = true;
                 } else {
-                    self.data.push(CacheEntry {
+                    self.entries.insert(
                         lba,
-                        sector: [0u8; SECTOR_SIZE],
-                        dirty: true,
-                    });
+                        CacheEntry {
+                            sector: [0u8; SECTOR_SIZE],
+                            dirty: true,
+                        },
+                    );
                 }
             } else {
                 let sector = self.entry_mut(lba)?;

@@ -58,6 +58,11 @@ for shell_launcher in kash kzsh; do
         chmod 755 "$IMAGE/bin/$shell_launcher"
     fi
 done
+# `/bin/sh` for scripts with a POSIX shebang.  The initramfs has no symlink
+# support, so ship a copy of ksh; the shell flavor is chosen by argv[0],
+# and "sh" falls back to the default plain ksh.
+cp "$IMAGE/bin/ksh" "$IMAGE/bin/sh"
+chmod 755 "$IMAGE/bin/sh"
 if [ -d "$ROOT/kports" ]; then
     cp -R "$ROOT/kports" "$IMAGE/kports"
 fi
