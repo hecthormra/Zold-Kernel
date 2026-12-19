@@ -84,6 +84,7 @@ pub const SYS_SET_TID_ADDRESS: u64 = 218;
 pub const SYS_CLOCK_GETTIME: u64 = 228;
 pub const SYS_CLOCK_NANOSLEEP: u64 = 230;
 pub const SYS_EXIT_GROUP: u64 = 231;
+pub const SYS_CLONE: u64 = 56;
 pub const SYS_KILL: u64 = 62;
 pub const SYS_RT_SIGRETURN: u64 = 300;
 pub const SYS_OPENAT: u64 = 257;
@@ -197,6 +198,16 @@ pub const SIG_MAX: u64 = 64;
 pub const fn sig_mask(sig: u64) -> u64 {
     1u64 << (sig - 1)
 }
+
+// ---------------------------------------------------------------------------
+// clone flags (Linux x86_64)
+// ---------------------------------------------------------------------------
+
+pub const CLONE_VM: u64 = 0x00000100;
+pub const CLONE_FS: u64 = 0x00000200;
+pub const CLONE_FILES: u64 = 0x00000400;
+pub const CLONE_SIGHAND: u64 = 0x00000800;
+pub const CLONE_THREAD: u64 = 0x00010000;
 
 /// `struct sigaction` (x86_64 layout, 32 bytes).
 #[repr(C)]

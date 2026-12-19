@@ -125,11 +125,13 @@ pub fn handle(frame: &mut InterruptFrame) {
             Ok(0)
         }
         SYS_KILL => process::sys_kill(a1, a2),
+        SYS_CLONE => process::sys_clone(frame, a1, a2, a3, a4, a5),
         SYS_RT_SIGACTION => process::sys_rt_sigaction(a1, a2, a3, a4),
         SYS_RT_SIGPROCMASK => process::sys_rt_sigprocmask(a1, a2, a3, a4),
         SYS_RT_SIGRETURN => {
             process::sys_rt_sigreturn(frame);
         }
+        SYS_EXIT_GROUP => process::sys_exit_group(a1 as i32),
         SYS_MADVISE => Ok(0),
         SYS_NANOSLEEP => sys_nanosleep(a1, a2),
         SYS_GETPID | SYS_GETTID => sys_getpid(),
@@ -189,7 +191,7 @@ pub fn handle(frame: &mut InterruptFrame) {
         },
         SYS_EXECVE => sys_execve(a1, a2, a3),
         SYS_WAIT4 => sys_wait4(a1 as i64, a2, a3),
-        SYS_EXIT | SYS_EXIT_GROUP => process::exit(a1 as i32),
+        SYS_EXIT => process::exit(a1 as i32),
         SYS_REBOOT => sys_reboot(a1, a2, a3),
         _ => Err(ENOSYS),
     };

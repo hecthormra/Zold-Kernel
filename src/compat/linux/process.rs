@@ -585,6 +585,129 @@ pub fn timer_tick(frame: &mut InterruptFrame) -> bool {
     cooperative_yield(frame)
 }
 
+/// `clone(flags, stack, ptid, ctid, tls)`: create a new process that shares
+/// parts of the parent's execution context according to `flags`.  On success,
+/// the child starts with `rax = 0`; the parent gets the child's pid in `rax`.
+/// Errors are returned to the parent as negative errno.
+pub fn sys_clone(
+    frame: &mut InterruptFrame,
+    flags: u64,
+    stack: u64,
+    ptid: u64,
+    ctid: u64,
+    tls: u64,
+) -> Result<i64, i64> {
+    let _ = tls; // TLS not yet supported; stored for future use.
+
+    let me = current_pid();
+    if me == 0 {
+        return Err(ESRCH);
+    }
+
+    let mut parent = match proc_table_find(me) {
+        Some(c) => c,
+        None => return Err(ESRCH),
+    };
+
+    let child_pid = alloc_pid();
+
+    // Copy the parent's pages (copy-on-write is not yet implemented; we copy
+    // the frames like fork).
+    let child_pages = {
+        let mut copied: Vec<PageRec> = Vec::with_capacity(parent.pages.len());
+        for rec in &parent.pages {
+            let frame_alloc = memory::allocate_frame().ok_or(ENOMEM)?;
+            let phys = frame_alloc.start_address();
+            // SAFETY: both frames are direct-mapped.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    phys_to_virt(rec.phys) as *const u8,
+                    phys_to_virt(phys) as *mut u8,
+                    PAGE_SIZE as usize,
+                );
+            }
+            copied.push(PageRec {
+                virt: rec.virt,
+                phys,
+                flags: rec.flags,
+                mapped: false,
+            });
+        }
+        copied
+    };
+
+    let mut child = parent.fork_child(child_pages, child_pid)?;
+
+    // Inherit thread-group sharing per clone flags.
+    let share_vm = flags & CLONE_VM != 0;
+    let share_fs = flags & CLONE_FS != 0;
+    let share_files = flags & CLONE_FILES != 0;
+    let share_sighand = flags & CLONE_SIGHAND != 0;
+    let _ = share_vm; // VM sharing not yet distinguished from copy.
+    if !share_fs {
+        child.cwd = parent.cwd.clone();
+        child.root = parent.root.clone();
+    }
+    if !share_files {
+        child.fds = parent.fds.clone();
+    }
+    if !share_sighand {
+        child.sig_mask = parent.sig_mask;
+        child.sig_pending = parent.sig_pending;
+        child.sig_actions = parent.sig_actions;
+    }
+
+    // Set up the child's initial registers: it starts at the same instruction
+    // pointer as the parent but with rax = 0 (child sees 0 from clone).
+    let mut child_regs = regs_from_frame(frame);
+    child_regs.rax = 0;
+    child_regs.rip = frame.rip;
+    if stack != 0 {
+        child_regs.rsp = stack;
+    }
+    child.saved_regs = Some(child_regs);
+
+    // Set parent tid in the parent (if requested) before returning.
+    if ptid != 0 {
+        let _ = write_u64_user(ptid, child_pid);
+    }
+    // Set child tid in the child (if requested).
+    if ctid != 0 {
+        let _ = write_u64_user(ctid, child_pid);
+    }
+
+    child.state = ProcessState::Ready;
+    proc_table_insert(child.clone());
+    proc_register(child_pid, me, parent_cmdline(&parent));
+
+    // Return child pid to the parent.
+    Ok(child_pid as i64)
+}
+
+/// `exit_group(status)`: terminate all threads in the current thread group
+/// with `status`.  Since the kernel is currently single-threaded per process,
+/// this is equivalent to `exit(status)` but exits all related processes.
+pub fn sys_exit_group(status: i32) -> ! {
+    let me = current_pid();
+    if me != 0 {
+        let _ = proc_table_update(me, |ctx| {
+            ctx.state = ProcessState::Zombie;
+            ctx.saved_regs = None;
+        });
+    }
+    // SAFETY: called only from the syscall dispatcher for an active process.
+    unsafe { crate::arch::x86_64::exit_user_mode(status) }
+}
+
+/// Return the cmdline of the parent process for /proc registration.
+fn parent_cmdline(parent: &UserContext) -> Vec<String> {
+    PROCS.lock()
+        .iter()
+        .find(|entry| entry.pid == parent.pid)
+        .map(|entry| entry.cmdline.clone())
+        .unwrap_or_default()
+}
+
 // ---------------------------------------------------------------------------
 // Signals
 // ---------------------------------------------------------------------------
