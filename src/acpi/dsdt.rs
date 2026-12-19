@@ -271,4 +271,45 @@ mod tests {
         let haystack = b"xxxx_S5_yyyy";
         assert_eq!(find_s5_name(haystack), Some(4));
     }
+
+    /// Build a DSDT where the \_S5 package contains a WordPrefix (0x0B)
+    /// integer instead of BytePrefix (0x0A).
+    fn build_dsdt_with_s5_word(slp_typa: u16) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.resize(36, 0);
+        bytes[0..4].copy_from_slice(b"DSDT");
+        bytes.push(0x08); // NameOp
+        bytes.extend_from_slice(S5_NAME);
+        bytes.push(0x12); // PackageOp
+        // Package body: WordPrefix op(1) + value(2) = 3 bytes
+        bytes.push(3);
+        bytes.push(0x0B); // WordPrefix
+        bytes.extend_from_slice(&slp_typa.to_le_bytes());
+        let total = bytes.len() as u32;
+        bytes[4..8].copy_from_slice(&total.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn parse_s5_decodes_word_prefix() {
+        const VAL: u16 = 0x0123;
+        let dsdt = build_dsdt_with_s5_word(VAL);
+        let s5_offset = find_s5_name(&dsdt).expect("S5 name not found");
+        let mut i = s5_offset + 4;
+        while i < dsdt.len() {
+            if dsdt[i] == 0x12 {
+                let (pkg_len, pkg_len_size) =
+                    decode_package_len(&dsdt, i + 1).expect("package length");
+                let body_start = i + 1 + pkg_len_size;
+                let body_end = body_start + pkg_len;
+                assert!(body_end <= dsdt.len());
+                let pos = body_start;
+                let (val, consumed) = decode_integer(&dsdt, pos).expect("integer");
+                assert_eq!(val, VAL as u64);
+                assert_eq!(consumed, 3); // WordPrefix op + 2 bytes
+                break;
+            }
+            i += 1;
+        }
+    }
 }

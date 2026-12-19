@@ -7,7 +7,7 @@ use crate::acpi::sdt::{self, find_table, SdtHeader};
 use crate::acpi::Rsdp;
 
 /// The FADT fields we need for software power-off and reboot.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Fadt {
     /// Physical address of the PM1a control register block.
     pub pm1a_cnt_blk: u16,
@@ -62,10 +62,19 @@ pub fn find_fadt(rsdp: Rsdp) -> Result<Fadt, FadtError> {
     let virt = crate::boot::phys_to_virt(phys) as *const u8;
     // SAFETY: FADT was found through validated ACPI tables, direct-mapped.
     let bytes = unsafe { core::slice::from_raw_parts(virt, len) };
+    parse_fadt_bytes(bytes)
+}
 
+/// Parse a FADT from a byte slice (host-testable; does not touch physical
+/// memory).  Revision 2+ tables use the 64-bit X_* fields; older tables fall
+/// back to the 32-bit ones.
+pub fn parse_fadt_bytes(bytes: &[u8]) -> Result<Fadt, FadtError> {
+    if bytes.len() < 24 {
+        return Err(FadtError::Truncated);
+    }
     let revision = bytes[8];
 
-    let fadt = if revision >= 2 && len >= 244 {
+    let fadt = if revision >= 2 && bytes.len() >= 244 {
         // Revision 2+: 64-bit X_* fields (offsets per ACPI spec).
         // X_PM1a_CNT_BLK at 0x24 (GAS), address at 0x24+9=0x2D.
         let pm1a = read_generic_address(bytes, 0x24);
@@ -226,5 +235,38 @@ mod tests {
     fn fadt_checksum_ok() {
         let bytes = build_fadt_v2();
         assert!(sdt::checksum_bytes_ok(&bytes));
+    }
+
+    #[test]
+    fn fadt_truncated_is_rejected() {
+        let bytes = vec![0u8; 10];
+        assert_eq!(
+            parse_fadt_bytes(&bytes),
+            Err(FadtError::Truncated)
+        );
+    }
+
+    #[test]
+    fn fadt_v1_uses_legacy_fields() {
+        let mut bytes = vec![0u8; 64];
+        bytes[0..4].copy_from_slice(&*b"FACP");
+        bytes[4..8].copy_from_slice(&64u32.to_le_bytes());
+        bytes[8] = 1; // revision 1
+        bytes[0x1C..0x20].copy_from_slice(&0x400u32.to_le_bytes()); // PM1a_CNT_BLK
+        bytes[0x22] = 4; // PM1_CNT_LEN
+        bytes[0x2E] = 0xB2; // SMI_CMD
+        bytes[0x2F] = 0x01; // ACPI_ENABLE
+        bytes[0x34..0x38].copy_from_slice(&0x1234u32.to_le_bytes()); // DSDT
+        let sum: u8 = bytes.iter().take(63).fold(0u8, |acc, &b| acc.wrapping_add(b));
+        bytes[9] = (!sum).wrapping_add(1);
+
+        let fadt = parse_fadt_bytes(&bytes).unwrap();
+        assert_eq!(fadt.pm1a_cnt_blk, 0x400);
+        assert_eq!(fadt.pm1_cnt_len, 4);
+        assert_eq!(fadt.smi_cmd, 0xB2);
+        assert_eq!(fadt.acpi_enable, 0x01);
+        assert_eq!(fadt.dsdt_phys, 0x1234);
+        assert_eq!(fadt.revision, 1);
+        assert!(!fadt.reset_reg_supported);
     }
 }
