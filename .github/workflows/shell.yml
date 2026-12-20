@@ -18,6 +18,8 @@ jobs:
         run: |
           docker pull voidlinux/voidlinux:latest
           docker run -d --name void-shell voidlinux/voidlinux:latest sleep infinity
+          docker exec void-shell mkdir -p /etc/xbps.d
+          docker exec void-shell sh -c 'printf "%s\\n" "repository=https://repo-default.voidlinux.org/current" > /etc/xbps.d/00-repository-main.conf'
           docker exec void-shell xbps-install -Syu
           docker exec void-shell xbps-install -y bash curl git tmux
 
