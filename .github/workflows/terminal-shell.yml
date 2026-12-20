@@ -16,36 +16,47 @@ jobs:
         with:
           authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
 
-      - name: Configure SSH terminal
+      - name: Configure SSH for all authorized devices
         env:
-          SSH_PUBLIC_KEY: ${{ secrets.ssh }}
+          SSH_AUTHORIZED_KEYS: ${{ secrets.ssh }}
         run: |
           set -euo pipefail
 
-          if [ -z "${SSH_PUBLIC_KEY}" ]; then
-            echo "::error::Missing repository secret named ssh"
+          if [ -z "${SSH_AUTHORIZED_KEYS//[[:space:]]/}" ]; then
+            echo "::error::Repository secret 'ssh' is empty. Add one or more public SSH keys, one per line."
             exit 1
           fi
 
           sudo apt-get update
           sudo apt-get install -y openssh-server
+          sudo install -d -m 0755 /run/sshd
           sudo install -d -m 700 -o runner -g runner /home/runner/.ssh
-          printf '%s\\n' "${SSH_PUBLIC_KEY}" | sudo tee /home/runner/.ssh/authorized_keys >/dev/null
+          printf '%s\n' "$SSH_AUTHORIZED_KEYS" | sudo tee /home/runner/.ssh/authorized_keys >/dev/null
           sudo chown runner:runner /home/runner/.ssh/authorized_keys
           sudo chmod 600 /home/runner/.ssh/authorized_keys
 
-          sudo sed -i 's/^#\\?PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config
-          sudo sed -i 's/^#\\?PubkeyAuthentication.*/PubkeyAuthentication yes/' /etc/ssh/sshd_config
+          sudo tee /etc/ssh/sshd_config.d/00-zold-shell.conf >/dev/null <<'EOF'
+          PubkeyAuthentication yes
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          PermitRootLogin no
+          AllowUsers runner
+          AuthorizedKeysFile .ssh/authorized_keys
+          EOF
+
           sudo sshd -t
           sudo systemctl enable --now ssh
+          sudo systemctl restart ssh
+
+          echo "SSH authorized public keys installed: $(sudo awk 'NF {count++} END {print count+0}' /home/runner/.ssh/authorized_keys)"
 
       - name: Show shell connection and keep runner alive
         run: |
           set -euo pipefail
           TAILSCALE_IP="$(tailscale ip -4)"
           echo "Temporary Linux Shell is online."
-          echo "Connect from Termux:"
-          echo "ssh -i ~/.ssh/id_ed25519 runner@${TAILSCALE_IP}"
+          echo "Connect from any device on your authorized Tailscale network using its matching private key:"
+          echo "ssh -i PATH_TO_PRIVATE_KEY runner@${TAILSCALE_IP}"
           echo "Private Tailscale IP: ${TAILSCALE_IP}"
           echo "This shell is temporary and will close when the workflow ends."
           sleep 21000
