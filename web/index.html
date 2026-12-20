@@ -1,11 +1,77 @@
 <!doctype html>
-<html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#080d18"><title>ZOLD AI</title>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#080d18"><title>ZOLD AI — Troll Edition</title>
 <style>
-:root{color-scheme:dark;--bg:#080d18;--panel:#101a2b;--line:#1e3553;--blue:#42a5ff;--text:#e8f2ff;--muted:#8ba2bf}*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 50% -20%,#17345a 0,transparent 55%),var(--bg);color:var(--text);font:15px system-ui,-apple-system,Segoe UI,sans-serif;min-height:100vh;display:flex;justify-content:center}.app{width:min(900px,100%);height:100dvh;display:flex;flex-direction:column;padding:18px;gap:14px}.top{display:flex;align-items:center;gap:12px;border:1px solid var(--line);background:#0c1524eF;padding:14px 16px;border-radius:18px;box-shadow:0 12px 40px #0005}.logo{width:42px;height:42px;border-radius:13px;background:linear-gradient(135deg,#1675d1,#52c5ff);display:grid;place-items:center;font-weight:900;color:#03101e;font-size:20px}.brand{font-weight:800;letter-spacing:2px}.sub{color:var(--muted);font-size:12px;margin-top:2px}.status{margin-left:auto;color:#66e3a2;font-size:12px}.status:before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;background:#48df91;margin-right:7px;box-shadow:0 0 12px #48df91}.chat{flex:1;overflow:auto;border:1px solid var(--line);border-radius:18px;background:#0b1422d9;padding:20px;display:flex;flex-direction:column;gap:18px}.welcome{text-align:center;margin:auto;max-width:440px;color:var(--muted)}.welcome h1{color:var(--text);font-size:27px;margin:10px 0}.spark{font-size:34px;color:var(--blue)}.msg{max-width:88%;padding:13px 16px;border:1px solid var(--line);border-radius:15px;white-space:pre-wrap;line-height:1.55;overflow-wrap:anywhere}.user{align-self:flex-end;background:#12345a;border-color:#245b91}.bot{align-self:flex-start;background:var(--panel)}.label{font-size:10px;color:var(--blue);letter-spacing:1.5px;margin-bottom:5px}.composer{border:1px solid var(--line);background:var(--panel);border-radius:18px;padding:10px;display:flex;gap:10px;align-items:flex-end}.composer textarea{flex:1;resize:none;max-height:150px;min-height:44px;background:transparent;border:0;outline:0;color:var(--text);font:inherit;padding:10px}.composer button{border:0;border-radius:12px;background:linear-gradient(135deg,#1675d1,#42a5ff);color:#03101e;font-weight:800;padding:0 20px;height:44px;cursor:pointer}.composer button:disabled{opacity:.45}.foot{text-align:center;color:#657d9b;font-size:11px}@media(max-width:600px){.app{padding:10px;gap:10px}.chat{padding:14px}.msg{max-width:95%}.top{padding:11px 13px}}
-</style></head><body><main class="app"><header class="top"><div class="logo">Z</div><div><div class="brand">ZOLD AI</div><div class="sub">Qwen2.5-Coder · Programming assistant</div></div><div class="status" id="status">ONLINE</div></header><section class="chat" id="chat"><div class="welcome" id="welcome"><div class="spark">✳</div><h1>Olá, desenvolvedor.</h1><div>Sou o ZOLD AI. Pergunte sobre Rust, Linux, kernels, Android ou qualquer desafio de programação.</div></div></section><form class="composer" id="form"><textarea id="prompt" rows="1" placeholder="Pergunte algo sobre programação..." required></textarea><button id="send" type="submit">Enviar ↗</button></form><div class="foot">ZOLD AI · Sessão privada via Tailscale</div></main>
+:root{color-scheme:dark;--bg:#070c16;--panel:#101b2d;--panel2:#0b1423;--line:#203a5c;--blue:#55b5ff;--cyan:#68e0e8;--text:#eaf4ff;--muted:#8da5c2;--green:#65e6a5;--shadow:0 18px 55px #0006}
+*{box-sizing:border-box}body{margin:0;min-height:100vh;background:radial-gradient(ellipse at 50% -20%,#173c68 0,transparent 55%),var(--bg);color:var(--text);font:15px/1.5 system-ui,-apple-system,Segoe UI,sans-serif}
+button,textarea{font:inherit}.shell{width:min(1440px,100%);min-height:100dvh;margin:auto;padding:22px;display:grid;grid-template-columns:250px minmax(0,1fr);grid-template-rows:auto minmax(520px,1fr) auto;gap:16px}
+.top{grid-column:1/-1;display:flex;align-items:center;gap:13px;padding:15px 18px;border:1px solid var(--line);border-radius:20px;background:#0b1525ed;box-shadow:var(--shadow)}
+.logo{width:46px;height:46px;border-radius:15px;background:linear-gradient(135deg,#1675d1,#6ce6ed);display:grid;place-items:center;color:#041321;font-size:23px;font-weight:1000;box-shadow:0 0 25px #42a5ff44;cursor:pointer;user-select:none}
+.brand{font-weight:900;letter-spacing:2.5px;font-size:17px}.sub{color:var(--muted);font-size:12px}.version{margin-left:8px;padding:3px 8px;border:1px solid #28527b;border-radius:99px;color:#8bcaff;font-size:10px;letter-spacing:.7px}
+.status{margin-left:auto;color:var(--green);font-size:11px;letter-spacing:1px}.status:before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--green);margin-right:8px;box-shadow:0 0 12px var(--green)}
+.side{grid-row:2/4;border:1px solid var(--line);border-radius:20px;background:#0b1424d9;padding:17px;display:flex;flex-direction:column;gap:16px}
+.side-title{font-size:10px;color:#7192b8;letter-spacing:1.8px;font-weight:800}.side-card{padding:13px;border:1px solid #1c3553;border-radius:14px;background:linear-gradient(145deg,#12243a,#0c1728)}.side-card strong{display:block;font-size:13px;margin-bottom:4px}.side-card p{font-size:11px;color:var(--muted);margin:0}
+.quick{display:grid;gap:8px}.quick button,.toolbtn{border:1px solid #244364;background:#101e31;color:#cce5ff;border-radius:11px;padding:9px 11px;text-align:left;font-size:12px;cursor:pointer;transition:.18s}.quick button:hover,.toolbtn:hover{border-color:var(--blue);background:#142b46;transform:translateY(-1px)}
+.side-bottom{margin-top:auto;color:#607b9d;font-size:10px;text-align:center}
+.main{min-width:0;min-height:520px;border:1px solid var(--line);border-radius:20px;background:#0a1423df;box-shadow:var(--shadow);display:flex;flex-direction:column;overflow:hidden}
+.toolbar{display:flex;align-items:center;gap:8px;padding:12px 15px;border-bottom:1px solid #1b304b}.toolbar-label{font-size:11px;color:var(--muted);margin-right:auto}.toolbtn{padding:7px 10px;text-align:center}
+.chat{flex:1;min-height:300px;overflow:auto;padding:24px;display:flex;flex-direction:column;gap:16px}
+.welcome{text-align:center;margin:auto;max-width:520px;color:var(--muted);padding:25px 10px}.spark{font-size:42px;color:var(--blue);text-shadow:0 0 25px #42a5ff88}.welcome h1{font-size:clamp(24px,3vw,34px);color:var(--text);margin:10px 0 5px}.welcome p{margin:0 auto;max-width:440px}
+.chips{display:flex;flex-wrap:wrap;justify-content:center;gap:8px;margin-top:20px}.chips button{border:1px solid #25496d;background:#10233a;color:#bfe0ff;border-radius:99px;padding:8px 12px;font-size:11px;cursor:pointer}.chips button:hover{background:#173657}
+.msg{max-width:min(820px,88%);padding:13px 16px;border:1px solid var(--line);border-radius:16px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.6;box-shadow:0 5px 18px #0002}.user{align-self:flex-end;background:#12375c;border-color:#28639a}.bot{align-self:flex-start;background:var(--panel)}.joke{align-self:center;background:#241d35;border-color:#574078;color:#e9d9ff;font-size:12px;text-align:center;max-width:90%}.label{font-size:10px;color:var(--blue);letter-spacing:1.5px;margin-bottom:5px;font-weight:800}
+.composer-wrap{padding:13px 15px 15px;border-top:1px solid #1b304b;background:#0c1727}.composer{display:flex;align-items:flex-end;gap:10px;padding:9px;border:1px solid #29496c;background:#101e31;border-radius:16px}.composer:focus-within{border-color:#4b9bd8;box-shadow:0 0 0 3px #42a5ff18}.composer textarea{flex:1;min-width:0;resize:vertical;max-height:150px;min-height:46px;background:transparent;border:0;outline:0;color:var(--text);padding:10px}.send{border:0;border-radius:12px;background:linear-gradient(135deg,#1675d1,#62d4e7);color:#041321;font-weight:900;padding:0 20px;height:46px;cursor:pointer}.send:disabled{opacity:.45}.hint{font-size:10px;color:#617b9a;text-align:center;margin-top:8px}
+.footer{grid-column:2;text-align:center;color:#637e9e;font-size:10px;padding:0 8px 4px}
+.toast{position:fixed;left:50%;bottom:22px;transform:translate(-50%,20px);opacity:0;pointer-events:none;background:#172a42;border:1px solid #3c6891;color:#d9efff;border-radius:12px;padding:11px 16px;box-shadow:var(--shadow);transition:.25s;z-index:5;font-size:12px}.toast.show{opacity:1;transform:translate(-50%,0)}
+body.potato{--bg:#17110a;--panel:#2a2114;--panel2:#21190f;--line:#59452b;--blue:#ffc36c;--cyan:#ffd68c}
+@media(max-width:900px){.shell{grid-template-columns:205px minmax(0,1fr);padding:14px;gap:12px}.side{padding:13px}.chat{padding:18px}.top{padding:12px 14px}}
+@media(max-width:680px){.shell{display:flex;flex-direction:column;padding:9px;gap:9px}.top{border-radius:15px;padding:10px 12px}.logo{width:39px;height:39px}.brand{font-size:15px}.sub{font-size:10px}.version{font-size:9px}.side{display:none}.main{min-height:calc(100dvh - 125px);border-radius:15px}.toolbar{padding:9px}.chat{padding:14px}.msg{max-width:96%}.composer-wrap{padding:10px}.send{padding:0 14px}.footer{order:3}.status{font-size:9px}}
+@media(min-width:681px) and (max-width:1050px){.shell{grid-template-columns:190px minmax(0,1fr)}.side-card{padding:10px}.toolbar-label{font-size:10px}}
+</style>
+</head>
+<body>
+<div class="shell">
+<header class="top">
+ <div class="logo" id="logo" title="Não clique 5 vezes...">Z</div>
+ <div><div class="brand">ZOLD AI <span class="version">v0.3.0 · TROLL EDITION</span></div><div class="sub">Qwen2.5-Coder · Assistente de programação</div></div>
+ <div class="status" id="status">ONLINE</div>
+</header>
+<aside class="side">
+ <div class="side-title">CENTRAL ZOLD</div>
+ <div class="side-card"><strong>⚡ Núcleo de IA</strong><p>Qwen Coder · 3B · Q4_K_M<br>Conectado pela rede privada.</p></div>
+ <div class="side-title">ATALHOS RÁPIDOS</div>
+ <div class="quick">
+  <button data-prompt="Explique este código como se eu estivesse começando agora.">🧠 Explicar código</button>
+  <button data-prompt="Me ajude a encontrar bugs neste trecho e explique as correções.">🐛 Caçar bugs</button>
+  <button data-prompt="Crie um exemplo em Rust com comentários e boas práticas.">🦀 Código Rust</button>
+  <button data-prompt="Me dê uma ideia de projeto Linux pequeno e divertido.">🐧 Ideia Linux</button>
+ </div>
+ <div class="side-card"><strong>🥔 Protocolo batata</strong><p>Existe um modo secreto. O logo sabe de coisas.</p></div>
+ <div class="side-bottom">FEITO DE TERMINAL, CAFÉ E TEIMOSIA<br>© ZOLD PROJECT</div>
+</aside>
+<main class="main">
+ <div class="toolbar"><span class="toolbar-label">TERMINAL DE CONVERSA <span style="color:#5c82aa">/ sessão atual</span></span><button class="toolbtn" id="prank">🎭 Trolagem</button><button class="toolbtn" id="clear">↺ Limpar</button></div>
+ <section class="chat" id="chat">
+  <div class="welcome" id="welcome"><div class="spark">✳</div><h1>Olá, desenvolvedor.</h1><p>O ZOLD está online. Pergunte sobre Rust, Linux, kernels, Android ou qualquer desafio de programação.</p><div class="chips"><button data-prompt="Me mostre uma curiosidade interessante sobre Rust.">🦀 Curiosidade Rust</button><button data-prompt="Como funciona um kernel Linux, em termos simples?">🐧 Kernel 101</button><button data-prompt="Me dê um desafio de programação curto.">🎯 Me desafie</button></div></div>
+ </section>
+ <div class="composer-wrap"><form class="composer" id="form"><textarea id="prompt" rows="1" placeholder="Manda a missão... (Enter envia · Shift+Enter quebra linha)" required></textarea><button class="send" id="send" type="submit">Enviar ↗</button></form><div class="hint">Dica: o botão 🎭 não melhora a IA. Só melhora o caos.</div></div>
+</main>
+<div class="footer">ZOLD AI v0.3.0 · Sessão privada via Tailscale · PC / Tablet / Mobile</div>
+</div>
+<div class="toast" id="toast" role="status"></div>
 <script>
-const chat=document.getElementById('chat'),form=document.getElementById('form'),input=document.getElementById('prompt'),send=document.getElementById('send'),statusEl=document.getElementById('status');const history=[];
-function bubble(role,text){document.getElementById('welcome')?.remove();const el=document.createElement('div');el.className='msg '+(role==='user'?'user':'bot');if(role!=='user'){const l=document.createElement('div');l.className='label';l.textContent='ZOLD AI';el.append(l)}const body=document.createElement('div');body.textContent=text;el.append(body);chat.append(el);chat.scrollTop=chat.scrollHeight;return body}
+const chat=document.getElementById('chat'),form=document.getElementById('form'),input=document.getElementById('prompt'),send=document.getElementById('send'),statusEl=document.getElementById('status'),toastEl=document.getElementById('toast');
+const history=[];let logoClicks=0,toastTimer;
+function toast(message){toastEl.textContent=message;toastEl.classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(()=>toastEl.classList.remove('show'),2600)}
+function bubble(role,text){document.getElementById('welcome')?.remove();const el=document.createElement('div');el.className='msg '+(role==='user'?'user':role==='joke'?'joke':'bot');if(role==='assistant'){const l=document.createElement('div');l.className='label';l.textContent='ZOLD AI';el.append(l)}const body=document.createElement('div');body.textContent=text;el.append(body);chat.append(el);chat.scrollTop=chat.scrollHeight;return body}
 async function submit(){const text=input.value.trim();if(!text||send.disabled)return;input.value='';bubble('user',text);history.push({role:'user',content:text});send.disabled=true;statusEl.textContent='PROCESSANDO';const out=bubble('assistant','Pensando...');try{const r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({messages:history})});if(!r.ok)throw new Error('HTTP '+r.status+' — '+await r.text());const data=await r.json();const answer=data.choices?.[0]?.message?.content||'O modelo retornou uma resposta vazia.';out.textContent=answer;history.push({role:'assistant',content:answer});statusEl.textContent='ONLINE'}catch(e){out.textContent='Falha ao consultar o modelo: '+e.message;statusEl.textContent='ERRO';history.pop()}finally{send.disabled=false;input.focus();chat.scrollTop=chat.scrollHeight}}
-form.addEventListener('submit',e=>{e.preventDefault();submit()});input.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();submit()}}); 
-</script></body></html>
+form.addEventListener('submit',e=>{e.preventDefault();submit()});
+input.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();submit()}});
+document.querySelectorAll('[data-prompt]').forEach(b=>b.addEventListener('click',()=>{input.value=b.dataset.prompt;input.focus()}));
+document.getElementById('prank').addEventListener('click',()=>{const jokes=['Verificando se o programador está usando ponto e vírgula... suspeito. 🧐','Compilando café... erro: açúcar não encontrado. ☕','Alerta: 127 bugs detectados. Calma, 126 são recursos. 🐛','A IA pensou por 3 segundos e pediu férias. 🤖','sudo make me a sandwich... acesso negado: geladeira bloqueada. 🥪'];bubble('joke',jokes[Math.floor(Math.random()*jokes.length)]);toast('Trolagem local ativada. Nenhum bit foi ferido. 😎')});
+document.getElementById('clear').addEventListener('click',()=>{history.length=0;chat.innerHTML='<div class="welcome" id="welcome"><div class="spark">✳</div><h1>Conversa reiniciada.</h1><p>Memória desta sessão limpa. Bora codar.</p></div>';statusEl.textContent='ONLINE';toast('Histórico da conversa limpo.')});
+document.getElementById('logo').addEventListener('click',()=>{logoClicks++;if(logoClicks>=5){logoClicks=0;document.body.classList.toggle('potato');toast(document.body.classList.contains('potato')?'🥔 MODO BATATA ATIVADO':'Modo batata desativado. A dignidade voltou.')}})
+</script>
+</body>
+</html>
