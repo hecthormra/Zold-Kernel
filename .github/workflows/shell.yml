@@ -32,12 +32,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y openssh-server
           sudo install -d -m 700 -o runner -g runner /home/runner/.ssh
-          printf '%s\n' "${SSH_PUBLIC_KEY}" | sudo tee /home/runner/.ssh/authorized_keys >/dev/null
+          printf '%s\\n' "${SSH_PUBLIC_KEY}" | sudo tee /home/runner/.ssh/authorized_keys >/dev/null
           sudo chown runner:runner /home/runner/.ssh/authorized_keys
           sudo chmod 600 /home/runner/.ssh/authorized_keys
 
-          sudo sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config
-          sudo sed -i 's/^#\?PubkeyAuthentication.*/PubkeyAuthentication yes/' /etc/ssh/sshd_config
+          sudo sed -i 's/^#\\?PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config
+          sudo sed -i 's/^#\\?PubkeyAuthentication.*/PubkeyAuthentication yes/' /etc/ssh/sshd_config
           sudo sshd -t
           sudo systemctl enable --now ssh
 
@@ -46,40 +46,43 @@ jobs:
           set -euo pipefail
           sudo apt-get install -y build-essential cmake git libcurl4-openssl-dev
           git clone --depth 1 https://github.com/ggml-org/llama.cpp.git
-          cmake -S llama.cpp -B llama.cpp/build \
-            -DCMAKE_BUILD_TYPE=Release \
+          cmake -S llama.cpp -B llama.cpp/build \\
+            -DCMAKE_BUILD_TYPE=Release \\
             -DGGML_NATIVE=OFF
           cmake --build llama.cpp/build --config Release -j2 --target llama-server
 
       - name: Start Qwen Coder API
         run: |
           set -euo pipefail
-          nohup ./llama.cpp/build/bin/llama-server \
-            --hf-repo Qwen/Qwen2.5-Coder-3B-Instruct-GGUF:Q4_K_M \
-            --host "$(tailscale ip -4)" \
-            --port 8080 \
-            --ctx-size 4096 \
-            --parallel 1 \
+          nohup ./llama.cpp/build/bin/llama-server \\
+            --hf-repo Qwen/Qwen2.5-Coder-3B-Instruct-GGUF:Q4_K_M \\
+            --host "$(tailscale ip -4)" \\
+            --port 8080 \\
+            --ctx-size 4096 \\
+            --parallel 1 \\
             > /tmp/zold-llama.log 2>&1 &
 
+          LLAMA_PID=$!
+          API_READY=0
           for attempt in $(seq 1 180); do
-            if curl -fsS "http://$(tailscale ip -4):8080/health" >/dev/null; then
-              echo "Qwen Coder API is ready on 127.0.0.1:8080."
-              break
-            fi
-            if ! kill -0 "$!" 2>/dev/null; then
+            if ! kill -0 "$LLAMA_PID" 2>/dev/null; then
               echo "::error::llama-server stopped. Recent log:"
               tail -n 100 /tmp/zold-llama.log
               exit 1
             fi
+            if curl -fsS "http://$(tailscale ip -4):8080/health" >/dev/null 2>&1; then
+              API_READY=1
+              break
+            fi
             sleep 10
           done
 
-          if ! curl -fsS "http://$(tailscale ip -4):8080/health" >/dev/null; then
+          if [ "$API_READY" -ne 1 ]; then
             echo "::error::Timed out waiting for the model. Recent log:"
             tail -n 100 /tmp/zold-llama.log
             exit 1
           fi
+          echo "Qwen Coder API is ready."
 
       - name: Start private ZOLD AI web chat
         run: |
@@ -87,19 +90,30 @@ jobs:
           WEB_IP="$(tailscale ip -4)"
           nohup python3 web/server.py "$WEB_IP" > /tmp/zold-web.log 2>&1 &
           WEB_PID=$!
-          for attempt in $(seq 1 20); do
-            if curl -fsS "http://$WEB_IP:8081/" >/dev/null; then
-              echo "ZOLD web chat is ready."
-              break
-            fi
+          WEB_READY=0
+
+          for attempt in $(seq 1 30); do
             if ! kill -0 "$WEB_PID" 2>/dev/null; then
               echo "::error::Web server stopped:"
               cat /tmp/zold-web.log
               exit 1
             fi
+
+            if curl -fsS "http://$WEB_IP:8081/" >/dev/null 2>&1; then
+              WEB_READY=1
+              break
+            fi
+
             sleep 2
           done
-          curl -fsS "http://$WEB_IP:8081/" >/dev/null
+
+          if [ "$WEB_READY" -ne 1 ]; then
+            echo "::error::Web server timed out:"
+            cat /tmp/zold-web.log
+            exit 1
+          fi
+
+          echo "ZOLD web chat is ready."
 
       - name: Show connection details and keep server alive
         run: |
