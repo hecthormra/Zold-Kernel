@@ -1,0 +1,51 @@
+name: Temporary Linux Shell
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  shell:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Connect runner to private Tailscale network
+        uses: tailscale/github-action@v4
+        with:
+          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
+
+      - name: Configure SSH terminal
+        env:
+          SSH_PUBLIC_KEY: ${{ secrets.ssh }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${SSH_PUBLIC_KEY}" ]; then
+            echo "::error::Missing repository secret named ssh"
+            exit 1
+          fi
+
+          sudo apt-get update
+          sudo apt-get install -y openssh-server
+          sudo install -d -m 700 -o runner -g runner /home/runner/.ssh
+          printf '%s\\n' "${SSH_PUBLIC_KEY}" | sudo tee /home/runner/.ssh/authorized_keys >/dev/null
+          sudo chown runner:runner /home/runner/.ssh/authorized_keys
+          sudo chmod 600 /home/runner/.ssh/authorized_keys
+
+          sudo sed -i 's/^#\\?PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config
+          sudo sed -i 's/^#\\?PubkeyAuthentication.*/PubkeyAuthentication yes/' /etc/ssh/sshd_config
+          sudo sshd -t
+          sudo systemctl enable --now ssh
+
+      - name: Show shell connection and keep runner alive
+        run: |
+          set -euo pipefail
+          TAILSCALE_IP="$(tailscale ip -4)"
+          echo "Temporary Linux Shell is online."
+          echo "Connect from Termux:"
+          echo "ssh -i ~/.ssh/id_ed25519 runner@${TAILSCALE_IP}"
+          echo "Private Tailscale IP: ${TAILSCALE_IP}"
+          echo "This shell is temporary and will close when the workflow ends."
+          sleep 21000
