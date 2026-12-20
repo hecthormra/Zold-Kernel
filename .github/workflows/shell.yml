@@ -2,12 +2,26 @@ name: Temporary Void Linux Shell
 
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/shell.yml"
+
+permissions:
+  contents: read
 
 jobs:
   shell:
     runs-on: ubuntu-latest
-    container:
-      image: voidlinux/voidlinux:latest
+    timeout-minutes: 360
     steps:
-      - name: Start interactive shell
+      - name: Prepare Void Linux container
+        run: |
+          docker pull voidlinux/voidlinux:latest
+          docker run -d --name void-shell voidlinux/voidlinux:latest sleep infinity
+          docker exec void-shell xbps-install -Syu
+          docker exec void-shell xbps-install -y bash curl git tmux
+
+      - name: Start temporary SSH terminal
         uses: mxschmitt/action-tmate@v3
+        with:
+          limit-access-to-actor: true
