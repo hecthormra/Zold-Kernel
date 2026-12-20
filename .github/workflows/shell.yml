@@ -1,4 +1,4 @@
-name: Temporary Ubuntu Shell
+name: Temporary Ubuntu SSH
 
 on:
   workflow_dispatch:
@@ -11,10 +11,37 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
-      - name: Start temporary SSH terminal
-        id: tmate
-        uses: mxschmitt/action-tmate@v3
+      - name: Connect runner to private Tailscale network
+        uses: tailscale/github-action@v4
         with:
-          limit-access-to-actor: true
-          detached: true
-          connect-timeout-seconds: 120
+          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
+
+      - name: Configure SSH access
+        env:
+          SSH_PUBLIC_KEY: ${{ secrets.SSH_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SSH_PUBLIC_KEY}" ]; then
+            echo "::error::Missing SSH_PUBLIC_KEY repository secret"
+            exit 1
+          fi
+
+          sudo apt-get update
+          sudo apt-get install -y openssh-server
+          sudo install -d -m 700 -o runner -g runner /home/runner/.ssh
+          printf '%s\n' "${SSH_PUBLIC_KEY}" | sudo tee /home/runner/.ssh/authorized_keys >/dev/null
+          sudo chown runner:runner /home/runner/.ssh/authorized_keys
+          sudo chmod 600 /home/runner/.ssh/authorized_keys
+
+          sudo sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config
+          sudo sed -i 's/^#\?PubkeyAuthentication.*/PubkeyAuthentication yes/' /etc/ssh/sshd_config
+          sudo sshd -t
+          sudo systemctl enable --now ssh
+
+      - name: Show private SSH address
+        run: |
+          echo "Ubuntu runner is online in your Tailscale network."
+          echo "Connect from your Void machine with:"
+          echo "ssh runner@$(tailscale ip -4)"
+          echo "Keep this workflow running while you use the shell."
+          sleep 21000
