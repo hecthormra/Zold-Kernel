@@ -1,4 +1,4 @@
-name: Temporary Ubuntu SSH
+name: ZOLD AI Server
 
 on:
   workflow_dispatch:
@@ -7,7 +7,7 @@ permissions:
   contents: read
 
 jobs:
-  shell:
+  ai-server:
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
@@ -18,11 +18,11 @@ jobs:
 
       - name: Configure SSH access
         env:
-          SSH_PUBLIC_KEY: ${{ secrets.SSH_PUBLIC_KEY }}
+          SSH_PUBLIC_KEY: ${{ secrets.ssh }}
         run: |
           set -euo pipefail
           if [ -z "${SSH_PUBLIC_KEY}" ]; then
-            echo "::error::Missing SSH_PUBLIC_KEY repository secret"
+            echo "::error::Missing repository secret named ssh (your Termux public key)"
             exit 1
           fi
 
@@ -38,10 +38,51 @@ jobs:
           sudo sshd -t
           sudo systemctl enable --now ssh
 
-      - name: Show private SSH address
+      - name: Build llama.cpp server
         run: |
-          echo "Ubuntu runner is online in your Tailscale network."
-          echo "Connect from your Void machine with:"
-          echo "ssh runner@$(tailscale ip -4)"
-          echo "Keep this workflow running while you use the shell."
+          set -euo pipefail
+          sudo apt-get install -y build-essential cmake git libcurl4-openssl-dev
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git
+          cmake -S llama.cpp -B llama.cpp/build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_NATIVE=OFF
+          cmake --build llama.cpp/build --config Release -j2 --target llama-server
+
+      - name: Start Qwen Coder API
+        run: |
+          set -euo pipefail
+          nohup ./llama.cpp/build/bin/llama-server \
+            --hf-repo Qwen/Qwen2.5-Coder-3B-Instruct-GGUF:Q4_K_M \
+            --host 127.0.0.1 \
+            --port 8080 \
+            --ctx-size 4096 \
+            --parallel 1 \
+            > /tmp/zold-llama.log 2>&1 &
+
+          for attempt in $(seq 1 180); do
+            if curl -fsS http://127.0.0.1:8080/health >/dev/null; then
+              echo "Qwen Coder API is ready on 127.0.0.1:8080."
+              break
+            fi
+            if ! kill -0 "$!" 2>/dev/null; then
+              echo "::error::llama-server stopped. Recent log:"
+              tail -n 100 /tmp/zold-llama.log
+              exit 1
+            fi
+            sleep 10
+          done
+
+          if ! curl -fsS http://127.0.0.1:8080/health >/dev/null; then
+            echo "::error::Timed out waiting for the model. Recent log:"
+            tail -n 100 /tmp/zold-llama.log
+            exit 1
+          fi
+
+      - name: Show connection details and keep server alive
+        run: |
+          echo "ZOLD AI Server is online."
+          echo "SSH: ssh -L 8080:127.0.0.1:8080 runner@$(tailscale ip -4)"
+          echo "API through the SSH tunnel: http://127.0.0.1:8080/v1"
+          echo "Model: Qwen2.5-Coder-3B-Instruct Q4_K_M"
+          echo "Keep this workflow running while using the model."
           sleep 21000
